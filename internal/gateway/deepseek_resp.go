@@ -2,12 +2,126 @@ package gateway
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/lieyan/responses2chat/internal/toolbridge"
 )
+
+func dsShouldRecoverDSML(tr *dsTransformedRequest) bool {
+	return tr != nil && !tr.toolChoiceNone && len(tr.allowedToolNames) > 0
+}
+
+func dsRecoveredRawItem(call toolbridge.DSMLCall, meta *toolbridge.ToolMeta) map[string]any {
+	id := newID("fc")
+	callID := newID("call")
+	if meta != nil && meta.NativeCustomTools[call.Name] {
+		rawInput := toolbridge.ExtractWrappedCustomInput(call.Arguments)
+		if call.RawBody != "" && call.Arguments == "{}" {
+			rawInput = call.RawBody
+		}
+		return map[string]any{
+			"id":      id,
+			"type":    "custom_tool_call",
+			"call_id": callID,
+			"name":    call.Name,
+			"input":   rawInput,
+			"status":  "completed",
+		}
+	}
+	return map[string]any{
+		"id":        id,
+		"type":      "function_call",
+		"call_id":   callID,
+		"name":      call.Name,
+		"arguments": call.Arguments,
+		"status":    "completed",
+	}
+}
+
+// dsRecoverOutputList scans non-streaming or completed response outputs for
+// leaked DSML tool calls inside assistant message text, stripping the markup
+// and appending recovered tool call items immediately after the message.
+func dsRecoverOutputList(rawOutputs []map[string]any, tr *dsTransformedRequest) ([]map[string]any, bool) {
+	if !dsShouldRecoverDSML(tr) || len(rawOutputs) == 0 {
+		return rawOutputs, false
+	}
+
+	out := make([]map[string]any, 0, len(rawOutputs))
+	recoveredAny := false
+
+	for _, item := range rawOutputs {
+		if item == nil || item["type"] != "message" {
+			out = append(out, item)
+			continue
+		}
+		cp := dsCloneMap(item)
+		var msgCalls []toolbridge.DSMLCall
+		hasRemainingContent := false
+
+		switch content := cp["content"].(type) {
+		case string:
+			clean, calls := toolbridge.ExtractDSML(content, tr.allowedToolNames, tr.toolMeta)
+			if len(calls) > 0 {
+				msgCalls = append(msgCalls, calls...)
+				cp["content"] = clean
+				hasRemainingContent = clean != ""
+			} else {
+				hasRemainingContent = true
+			}
+		case []any:
+			newParts := make([]any, 0, len(content))
+			for _, rawPart := range content {
+				pm, ok := rawPart.(map[string]any)
+				if !ok || pm == nil {
+					newParts = append(newParts, rawPart)
+					hasRemainingContent = true
+					continue
+				}
+				pt, _ := pm["type"].(string)
+				if pt == "output_text" || pt == "text" {
+					text, _ := pm["text"].(string)
+					clean, calls := toolbridge.ExtractDSML(text, tr.allowedToolNames, tr.toolMeta)
+					if len(calls) > 0 {
+						msgCalls = append(msgCalls, calls...)
+						pm["text"] = clean
+						anns, _ := pm["annotations"].([]any)
+						if clean != "" || len(anns) > 0 {
+							newParts = append(newParts, pm)
+							hasRemainingContent = true
+						}
+						continue
+					}
+				}
+				newParts = append(newParts, pm)
+				hasRemainingContent = true
+			}
+			cp["content"] = newParts
+		default:
+			hasRemainingContent = true
+		}
+
+		if len(msgCalls) == 0 {
+			out = append(out, item)
+			continue
+		}
+		recoveredAny = true
+		if hasRemainingContent {
+			out = append(out, cp)
+		}
+		for _, call := range msgCalls {
+			out = append(out, dsRecoveredRawItem(call, tr.toolMeta))
+		}
+	}
+
+	if !recoveredAny {
+		return rawOutputs, false
+	}
+	return out, true
+}
 
 func transformDeepSeekNonStreamResponse(
 	rawBody []byte,
@@ -21,7 +135,11 @@ func transformDeepSeekNonStreamResponse(
 
 	rawRespID, _ := respObj["id"].(string)
 	rawOutputs := dsExtractOutputMaps(respObj["output"])
-	dsSaveTurnToStore(cfg.SessionStore, rawRespID, tr, rawOutputs)
+	cleanRawOutputs, recovered := dsRecoverOutputList(rawOutputs, tr)
+	if recovered {
+		respObj["output"] = dsAnySliceFromMaps(cleanRawOutputs)
+	}
+	dsSaveTurnToStore(cfg.SessionStore, rawRespID, tr, cleanRawOutputs)
 
 	dsRewriteResponseObject(respObj, tr, cfg)
 
@@ -32,15 +150,70 @@ func transformDeepSeekNonStreamResponse(
 	return out, nil
 }
 
+type dsStreamEmitter struct {
+	w       http.ResponseWriter
+	flusher http.Flusher
+	nextSeq int64
+}
+
+func (e *dsStreamEmitter) emit(eventName string, payload map[string]any) error {
+	payload["sequence_number"] = e.nextSeq
+	e.nextSeq++
+	return dsWriteJSONSSE(e.w, e.flusher, eventName, payload)
+}
+
 type dsActiveStreamItem struct {
 	kind            toolbridge.CallKind
 	origName        string
 	namespace       string
 	itemID          string
-	outputIndex     any
+	callID          string
+	upOutIdx        int
+	hasUpOutIdx     bool
+	downOutIdx      int
+	hasDownOutIdx   bool
 	extractor       *toolbridge.JSONInputExtractor
 	emittedAnyDelta bool
 	argsBuf         strings.Builder
+}
+
+type dsActiveStreamMessage struct {
+	itemID           string
+	upOutIdx         int
+	hasUpOutIdx      bool
+	downOutIdx       int
+	hasDownOutIdx    bool
+	addedPayload     map[string]any
+	itemEmitted      bool
+	partAddedPayload map[string]any
+	partEmitted      bool
+	textContentIdx   any
+	filter           *toolbridge.DSMLStreamFilter
+	emittedText      strings.Builder
+	sawAnyDelta      bool
+	textDoneEmitted  bool
+	partDoneEmitted  bool
+	finished         bool
+	recoveredCalls   []toolbridge.DSMLCall
+}
+
+func dsIntVal(v any) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	case float64:
+		return int(n), true
+	case json.Number:
+		i, err := n.Int64()
+		if err != nil {
+			return 0, false
+		}
+		return int(i), true
+	default:
+		return 0, false
+	}
 }
 
 func streamRewriteDeepSeekResponses(
@@ -51,12 +224,239 @@ func streamRewriteDeepSeekResponses(
 	maxEventBytes int64,
 ) error {
 	flusher, _ := w.(http.Flusher)
+	emitter := &dsStreamEmitter{w: w, flusher: flusher}
 	reader := newSSEFrameReader(upstreamBody, maxEventBytes)
 
-	activeItems := make(map[string]*dsActiveStreamItem)
+	recoverDSML := dsShouldRecoverDSML(tr)
+	mirrorReasoning := cfg.MirrorReasoningToSummary || (tr != nil && tr.wantsReasoningSummary)
+	reasoningSummaryAdded := make(map[string]bool)
+
+	reasoningKey := func(payload map[string]any) string {
+		if id, _ := payload["item_id"].(string); id != "" {
+			return "id:" + id
+		}
+		if oi, ok := dsIntVal(payload["output_index"]); ok {
+			return "idx:" + strconv.Itoa(oi)
+		}
+		return "default"
+	}
+
+	activeToolsByID := make(map[string]*dsActiveStreamItem)
+	activeToolsByUpIdx := make(map[int]*dsActiveStreamItem)
+	activeMsgsByID := make(map[string]*dsActiveStreamMessage)
+	activeMsgsByUpIdx := make(map[int]*dsActiveStreamMessage)
+
+	nextOutIdx := 0
+	upstreamToDownIdx := make(map[int]int)
+	allocOutIdx := func() int {
+		idx := nextOutIdx
+		nextOutIdx++
+		return idx
+	}
+	resolveOutIdx := func(upIdx int, hasUpIdx bool) int {
+		if !hasUpIdx {
+			return allocOutIdx()
+		}
+		if mapped, ok := upstreamToDownIdx[upIdx]; ok {
+			return mapped
+		}
+		mapped := allocOutIdx()
+		upstreamToDownIdx[upIdx] = mapped
+		return mapped
+	}
+	remapPayloadOutIdx := func(payload map[string]any) {
+		if upIdx, ok := dsIntVal(payload["output_index"]); ok {
+			if mapped, found := upstreamToDownIdx[upIdx]; found {
+				payload["output_index"] = mapped
+			}
+		}
+	}
+
+	registerTool := func(t *dsActiveStreamItem) {
+		if t.itemID != "" {
+			activeToolsByID[t.itemID] = t
+		}
+		if t.callID != "" && t.callID != t.itemID {
+			activeToolsByID[t.callID] = t
+		}
+		if t.hasUpOutIdx {
+			activeToolsByUpIdx[t.upOutIdx] = t
+		}
+	}
+	lookupTool := func(itemID string, upIdx int, hasUpIdx bool) *dsActiveStreamItem {
+		if itemID != "" {
+			if t, ok := activeToolsByID[itemID]; ok {
+				return t
+			}
+		}
+		if hasUpIdx {
+			if t, ok := activeToolsByUpIdx[upIdx]; ok {
+				return t
+			}
+		}
+		return nil
+	}
+	removeTool := func(t *dsActiveStreamItem) {
+		if t == nil {
+			return
+		}
+		if t.itemID != "" {
+			delete(activeToolsByID, t.itemID)
+		}
+		if t.callID != "" {
+			delete(activeToolsByID, t.callID)
+		}
+		if t.hasUpOutIdx {
+			delete(activeToolsByUpIdx, t.upOutIdx)
+		}
+	}
+
+	registerMsg := func(m *dsActiveStreamMessage) {
+		if m.itemID != "" {
+			activeMsgsByID[m.itemID] = m
+		}
+		if m.hasUpOutIdx {
+			activeMsgsByUpIdx[m.upOutIdx] = m
+		}
+	}
+	lookupMsg := func(itemID string, upIdx int, hasUpIdx bool) *dsActiveStreamMessage {
+		if itemID != "" {
+			if m, ok := activeMsgsByID[itemID]; ok {
+				return m
+			}
+		}
+		if hasUpIdx {
+			if m, ok := activeMsgsByUpIdx[upIdx]; ok {
+				return m
+			}
+		}
+		return nil
+	}
+	removeMsg := func(m *dsActiveStreamMessage) {
+		if m == nil {
+			return
+		}
+		if m.itemID != "" {
+			delete(activeMsgsByID, m.itemID)
+		}
+		if m.hasUpOutIdx {
+			delete(activeMsgsByUpIdx, m.upOutIdx)
+		}
+	}
+
+	ensureMsgAdded := func(m *dsActiveStreamMessage) error {
+		if m.itemEmitted {
+			return nil
+		}
+		if !m.hasDownOutIdx {
+			m.downOutIdx = resolveOutIdx(m.upOutIdx, m.hasUpOutIdx)
+			m.hasDownOutIdx = true
+		}
+		added := m.addedPayload
+		if added == nil {
+			if m.itemID == "" {
+				m.itemID = newID("msg")
+			}
+			added = map[string]any{
+				"type": "response.output_item.added",
+				"item": map[string]any{
+					"id":      m.itemID,
+					"type":    "message",
+					"status":  "in_progress",
+					"role":    "assistant",
+					"content": []any{},
+				},
+			}
+		}
+		added["output_index"] = m.downOutIdx
+		m.itemEmitted = true
+		return emitter.emit("response.output_item.added", added)
+	}
+
+	ensureMsgTextPartAdded := func(m *dsActiveStreamMessage) error {
+		if err := ensureMsgAdded(m); err != nil {
+			return err
+		}
+		if m.partEmitted {
+			return nil
+		}
+		partAdded := m.partAddedPayload
+		if partAdded == nil {
+			ci := m.textContentIdx
+			if ci == nil {
+				ci = 0
+			}
+			partAdded = map[string]any{
+				"type":          "response.content_part.added",
+				"item_id":       m.itemID,
+				"content_index": ci,
+				"part": map[string]any{
+					"type":        "output_text",
+					"text":        "",
+					"annotations": []any{},
+				},
+			}
+		}
+		partAdded["output_index"] = m.downOutIdx
+		m.partEmitted = true
+		return emitter.emit("response.content_part.added", partAdded)
+	}
+
+	finalizeMsgFilter := func(m *dsActiveStreamMessage, fallbackText string) error {
+		if m.finished {
+			return nil
+		}
+		if !m.sawAnyDelta && fallbackText != "" {
+			if safe := m.filter.Feed(fallbackText); safe != "" {
+				if err := ensureMsgTextPartAdded(m); err != nil {
+					return err
+				}
+				m.emittedText.WriteString(safe)
+				ci := m.textContentIdx
+				if ci == nil {
+					ci = 0
+				}
+				if err := emitter.emit("response.output_text.delta", map[string]any{
+					"type":          "response.output_text.delta",
+					"item_id":       m.itemID,
+					"output_index":  m.downOutIdx,
+					"content_index": ci,
+					"delta":         safe,
+				}); err != nil {
+					return err
+				}
+			}
+		}
+		tail, calls := m.filter.Finish()
+		m.finished = true
+		m.recoveredCalls = calls
+		if tail != "" {
+			if err := ensureMsgTextPartAdded(m); err != nil {
+				return err
+			}
+			m.emittedText.WriteString(tail)
+			ci := m.textContentIdx
+			if ci == nil {
+				ci = 0
+			}
+			if err := emitter.emit("response.output_text.delta", map[string]any{
+				"type":          "response.output_text.delta",
+				"item_id":       m.itemID,
+				"output_index":  m.downOutIdx,
+				"content_index": ci,
+				"delta":         tail,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
 	var rawCompletedOutputs []map[string]any
+	var finalRewrittenOutputs []map[string]any
 	var capturedRespID string
 	savedSession := false
+	sawRecoveredDSML := false
 
 	for {
 		ev, err := reader.Next()
@@ -89,56 +489,112 @@ func streamRewriteDeepSeekResponses(
 		}
 
 		switch evType {
-		case "response.created", "response.in_progress", "response.incomplete", "response.failed":
+		case "response.created", "response.in_progress", "response.failed":
 			if respObj, ok := payload["response"].(map[string]any); ok {
 				if id, _ := respObj["id"].(string); id != "" {
 					capturedRespID = id
 				}
 				dsRewriteResponseObject(respObj, tr, cfg)
 			}
-			if err := dsWriteJSONSSE(w, flusher, ev.Event, payload); err != nil {
+			if err := emitter.emit(ev.Event, payload); err != nil {
 				return err
 			}
 
-		case "response.completed":
+		case "response.completed", "response.incomplete":
 			if respObj, ok := payload["response"].(map[string]any); ok {
 				if id, _ := respObj["id"].(string); id != "" {
 					capturedRespID = id
 				}
 				rawOut := dsExtractOutputMaps(respObj["output"])
-				if len(rawOut) == 0 && len(rawCompletedOutputs) > 0 {
-					rawOut = rawCompletedOutputs
+				if sawRecoveredDSML || (len(finalRewrittenOutputs) > 0 && len(finalRewrittenOutputs) >= len(rawOut)) {
+					dsSaveTurnToStore(cfg.SessionStore, capturedRespID, tr, rawCompletedOutputs)
+					savedSession = true
+					respObj["output"] = dsAnySliceFromMaps(finalRewrittenOutputs)
+					if cfg.RestoreResponseModel && tr.originalModel != "" {
+						respObj["model"] = tr.originalModel
+					}
+					if tr.originalPrevRespID != "" {
+						respObj["previous_response_id"] = tr.originalPrevRespID
+					}
+				} else {
+					if len(rawOut) == 0 && len(rawCompletedOutputs) > 0 {
+						rawOut = rawCompletedOutputs
+					}
+					cleanOut, recovered := dsRecoverOutputList(rawOut, tr)
+					if recovered {
+						respObj["output"] = dsAnySliceFromMaps(cleanOut)
+						rawOut = cleanOut
+					}
+					dsSaveTurnToStore(cfg.SessionStore, capturedRespID, tr, rawOut)
+					savedSession = true
+					dsRewriteResponseObject(respObj, tr, cfg)
 				}
-				dsSaveTurnToStore(cfg.SessionStore, capturedRespID, tr, rawOut)
-				savedSession = true
-				dsRewriteResponseObject(respObj, tr, cfg)
 			}
-			if err := dsWriteJSONSSE(w, flusher, ev.Event, payload); err != nil {
+			if err := emitter.emit(ev.Event, payload); err != nil {
 				return err
 			}
 
 		case "response.output_item.added":
+			upIdx, hasUpIdx := dsIntVal(payload["output_index"])
 			if item, ok := payload["item"].(map[string]any); ok && item != nil {
-				if item["type"] == "function_call" && tr.toolMeta != nil {
+				iType, _ := item["type"].(string)
+
+				if iType == "message" && recoverDSML {
+					itemID, _ := item["id"].(string)
+					if itemID == "" {
+						itemID = newID("msg")
+						item["id"] = itemID
+					}
+					m := &dsActiveStreamMessage{
+						itemID:       itemID,
+						upOutIdx:     upIdx,
+						hasUpOutIdx:  hasUpIdx,
+						addedPayload: payload,
+						filter:       toolbridge.NewDSMLStreamFilter(tr.allowedToolNames, tr.toolMeta),
+					}
+					registerMsg(m)
+					// Defer emitting message added until confirmed non-DSML text arrives.
+					continue
+				}
+
+				if iType == "function_call" && tr.toolMeta != nil {
 					name, _ := item["name"].(string)
 					kind, origName, ns := tr.toolMeta.ClassifyFunctionCall(name)
 					if kind != toolbridge.CallKindNative {
 						itemID, _ := item["id"].(string)
+						if itemID == "" {
+							itemID = newID("fc")
+							item["id"] = itemID
+						}
+						callID, _ := item["call_id"].(string)
+						if callID == "" {
+							callID = newID("call")
+							item["call_id"] = callID
+						}
+						initArgs, _ := item["arguments"].(string)
+
 						tracker := &dsActiveStreamItem{
 							kind:        kind,
 							origName:    origName,
 							namespace:   ns,
 							itemID:      itemID,
-							outputIndex: payload["output_index"],
+							callID:      callID,
+							upOutIdx:    upIdx,
+							hasUpOutIdx: hasUpIdx,
 						}
 						if kind == toolbridge.CallKindWrappedCustom {
 							tracker.extractor = &toolbridge.JSONInputExtractor{}
 						}
-						if itemID != "" {
-							activeItems[itemID] = tracker
+						if initArgs != "" {
+							tracker.argsBuf.WriteString(initArgs)
 						}
+						registerTool(tracker)
+
 						switch kind {
 						case toolbridge.CallKindWrappedCustom:
+							tracker.downOutIdx = resolveOutIdx(upIdx, hasUpIdx)
+							tracker.hasDownOutIdx = true
+							payload["output_index"] = tracker.downOutIdx
 							item["type"] = "custom_tool_call"
 							item["name"] = origName
 							if ns != "" {
@@ -146,16 +602,32 @@ func streamRewriteDeepSeekResponses(
 							}
 							delete(item, "arguments")
 							item["input"] = ""
-							if err := dsWriteJSONSSE(w, flusher, ev.Event, payload); err != nil {
+							if err := emitter.emit(ev.Event, payload); err != nil {
 								return err
+							}
+							if initArgs != "" {
+								if extracted := tracker.extractor.Feed(initArgs); extracted != "" {
+									tracker.emittedAnyDelta = true
+									if err := emitter.emit("response.custom_tool_call_input.delta", map[string]any{
+										"type":         "response.custom_tool_call_input.delta",
+										"item_id":      itemID,
+										"output_index": tracker.downOutIdx,
+										"delta":        extracted,
+									}); err != nil {
+										return err
+									}
+								}
 							}
 							continue
 						case toolbridge.CallKindNamespaceFunc:
+							tracker.downOutIdx = resolveOutIdx(upIdx, hasUpIdx)
+							tracker.hasDownOutIdx = true
+							payload["output_index"] = tracker.downOutIdx
 							item["name"] = origName
 							if ns != "" {
 								item["namespace"] = ns
 							}
-							if err := dsWriteJSONSSE(w, flusher, ev.Event, payload); err != nil {
+							if err := emitter.emit(ev.Event, payload); err != nil {
 								return err
 							}
 							continue
@@ -165,20 +637,181 @@ func streamRewriteDeepSeekResponses(
 						}
 					}
 				}
-				if cfg.MirrorReasoningToSummary && item["type"] == "reasoning" {
+				if mirrorReasoning && iType == "reasoning" {
 					if _, hasSummary := item["summary"]; !hasSummary {
 						item["summary"] = []any{}
 					}
 				}
+				if iType == "custom_tool_call" && tr.toolMeta != nil {
+					if name, _ := item["name"].(string); name != "" {
+						if orig, ok := tr.toolMeta.RenamedFuncs[name]; ok && orig != "" {
+							item["name"] = orig
+						}
+					}
+				}
 			}
-			if err := dsWriteJSONSSE(w, flusher, ev.Event, payload); err != nil {
+			if hasUpIdx {
+				payload["output_index"] = resolveOutIdx(upIdx, true)
+			}
+			if err := emitter.emit(ev.Event, payload); err != nil {
+				return err
+			}
+
+		case "response.content_part.added":
+			itemID, _ := payload["item_id"].(string)
+			upIdx, hasUpIdx := dsIntVal(payload["output_index"])
+			if m := lookupMsg(itemID, upIdx, hasUpIdx); m != nil {
+				part, _ := payload["part"].(map[string]any)
+				pt, _ := part["type"].(string)
+				if (pt == "" || pt == "output_text") && !m.partEmitted {
+					m.partAddedPayload = payload
+					m.textContentIdx = payload["content_index"]
+					continue
+				}
+				if err := ensureMsgAdded(m); err != nil {
+					return err
+				}
+				payload["output_index"] = m.downOutIdx
+				if err := emitter.emit(ev.Event, payload); err != nil {
+					return err
+				}
+				continue
+			}
+			remapPayloadOutIdx(payload)
+			if err := emitter.emit(ev.Event, payload); err != nil {
+				return err
+			}
+
+		case "response.output_text.delta":
+			itemID, _ := payload["item_id"].(string)
+			upIdx, hasUpIdx := dsIntVal(payload["output_index"])
+			if m := lookupMsg(itemID, upIdx, hasUpIdx); m != nil {
+				m.sawAnyDelta = true
+				delta, _ := payload["delta"].(string)
+				if safe := m.filter.Feed(delta); safe != "" {
+					if err := ensureMsgTextPartAdded(m); err != nil {
+						return err
+					}
+					m.emittedText.WriteString(safe)
+					payload["output_index"] = m.downOutIdx
+					payload["delta"] = safe
+					if err := emitter.emit(ev.Event, payload); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			remapPayloadOutIdx(payload)
+			if err := emitter.emit(ev.Event, payload); err != nil {
+				return err
+			}
+
+		case "response.output_text.annotation.added":
+			itemID, _ := payload["item_id"].(string)
+			upIdx, hasUpIdx := dsIntVal(payload["output_index"])
+			if m := lookupMsg(itemID, upIdx, hasUpIdx); m != nil {
+				if err := ensureMsgTextPartAdded(m); err != nil {
+					return err
+				}
+				payload["output_index"] = m.downOutIdx
+				if err := emitter.emit(ev.Event, payload); err != nil {
+					return err
+				}
+				continue
+			}
+			remapPayloadOutIdx(payload)
+			if err := emitter.emit(ev.Event, payload); err != nil {
+				return err
+			}
+
+		case "response.output_text.done":
+			itemID, _ := payload["item_id"].(string)
+			upIdx, hasUpIdx := dsIntVal(payload["output_index"])
+			if m := lookupMsg(itemID, upIdx, hasUpIdx); m != nil {
+				fallbackText, _ := payload["text"].(string)
+				if err := finalizeMsgFilter(m, fallbackText); err != nil {
+					return err
+				}
+				if m.emittedText.Len() > 0 || len(m.recoveredCalls) == 0 || m.partEmitted {
+					if err := ensureMsgTextPartAdded(m); err != nil {
+						return err
+					}
+					payload["output_index"] = m.downOutIdx
+					payload["text"] = m.emittedText.String()
+					m.textDoneEmitted = true
+					if err := emitter.emit(ev.Event, payload); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			remapPayloadOutIdx(payload)
+			if err := emitter.emit(ev.Event, payload); err != nil {
+				return err
+			}
+
+		case "response.content_part.done":
+			itemID, _ := payload["item_id"].(string)
+			upIdx, hasUpIdx := dsIntVal(payload["output_index"])
+			if m := lookupMsg(itemID, upIdx, hasUpIdx); m != nil {
+				part, _ := payload["part"].(map[string]any)
+				pt, _ := part["type"].(string)
+				if pt == "" || pt == "output_text" {
+					fallbackText, _ := part["text"].(string)
+					if err := finalizeMsgFilter(m, fallbackText); err != nil {
+						return err
+					}
+					if m.emittedText.Len() == 0 && len(m.recoveredCalls) > 0 && !m.partEmitted {
+						continue
+					}
+					if err := ensureMsgTextPartAdded(m); err != nil {
+						return err
+					}
+					if !m.textDoneEmitted {
+						ci := m.textContentIdx
+						if ci == nil {
+							ci = 0
+						}
+						m.textDoneEmitted = true
+						if err := emitter.emit("response.output_text.done", map[string]any{
+							"type":          "response.output_text.done",
+							"item_id":       m.itemID,
+							"output_index":  m.downOutIdx,
+							"content_index": ci,
+							"text":          m.emittedText.String(),
+						}); err != nil {
+							return err
+						}
+					}
+					if part != nil {
+						part["text"] = m.emittedText.String()
+					}
+					payload["output_index"] = m.downOutIdx
+					m.partDoneEmitted = true
+					if err := emitter.emit(ev.Event, payload); err != nil {
+						return err
+					}
+					continue
+				}
+				if err := ensureMsgAdded(m); err != nil {
+					return err
+				}
+				payload["output_index"] = m.downOutIdx
+				if err := emitter.emit(ev.Event, payload); err != nil {
+					return err
+				}
+				continue
+			}
+			remapPayloadOutIdx(payload)
+			if err := emitter.emit(ev.Event, payload); err != nil {
 				return err
 			}
 
 		case "response.function_call_arguments.delta":
 			itemID, _ := payload["item_id"].(string)
+			upIdx, hasUpIdx := dsIntVal(payload["output_index"])
 			delta, _ := payload["delta"].(string)
-			if tracker, ok := activeItems[itemID]; ok {
+			if tracker := lookupTool(itemID, upIdx, hasUpIdx); tracker != nil {
 				switch tracker.kind {
 				case toolbridge.CallKindWrappedCustom:
 					tracker.argsBuf.WriteString(delta)
@@ -186,14 +819,11 @@ func streamRewriteDeepSeekResponses(
 						tracker.emittedAnyDelta = true
 						customEv := map[string]any{
 							"type":         "response.custom_tool_call_input.delta",
-							"item_id":      itemID,
-							"output_index": payload["output_index"],
+							"item_id":      tracker.itemID,
+							"output_index": tracker.downOutIdx,
 							"delta":        extracted,
 						}
-						if seq, ok := payload["sequence_number"]; ok {
-							customEv["sequence_number"] = seq
-						}
-						if err := dsWriteJSONSSE(w, flusher, "response.custom_tool_call_input.delta", customEv); err != nil {
+						if err := emitter.emit("response.custom_tool_call_input.delta", customEv); err != nil {
 							return err
 						}
 					}
@@ -201,18 +831,31 @@ func streamRewriteDeepSeekResponses(
 				case toolbridge.CallKindBuiltinApplyPatch, toolbridge.CallKindLocalShell, toolbridge.CallKindShell:
 					tracker.argsBuf.WriteString(delta)
 					continue
+				case toolbridge.CallKindNamespaceFunc:
+					payload["item_id"] = tracker.itemID
+					payload["output_index"] = tracker.downOutIdx
+					if err := emitter.emit(ev.Event, payload); err != nil {
+						return err
+					}
+					continue
 				}
 			}
-			if err := dsWriteJSONSSE(w, flusher, ev.Event, payload); err != nil {
+			remapPayloadOutIdx(payload)
+			if err := emitter.emit(ev.Event, payload); err != nil {
 				return err
 			}
 
 		case "response.function_call_arguments.done":
 			itemID, _ := payload["item_id"].(string)
+			upIdx, hasUpIdx := dsIntVal(payload["output_index"])
 			fullArgs, _ := payload["arguments"].(string)
-			if tracker, ok := activeItems[itemID]; ok {
+			if fullArgs != "" {
+				fullArgs = toolbridge.RepairFunctionCallArguments(fullArgs)
+				payload["arguments"] = fullArgs
+			}
+			if tracker := lookupTool(itemID, upIdx, hasUpIdx); tracker != nil {
 				if fullArgs == "" {
-					fullArgs = tracker.argsBuf.String()
+					fullArgs = toolbridge.RepairFunctionCallArguments(tracker.argsBuf.String())
 				}
 				switch tracker.kind {
 				case toolbridge.CallKindWrappedCustom:
@@ -220,24 +863,21 @@ func streamRewriteDeepSeekResponses(
 					if !tracker.emittedAnyDelta && rawInput != "" {
 						deltaEv := map[string]any{
 							"type":         "response.custom_tool_call_input.delta",
-							"item_id":      itemID,
-							"output_index": payload["output_index"],
+							"item_id":      tracker.itemID,
+							"output_index": tracker.downOutIdx,
 							"delta":        rawInput,
 						}
-						if err := dsWriteJSONSSE(w, flusher, "response.custom_tool_call_input.delta", deltaEv); err != nil {
+						if err := emitter.emit("response.custom_tool_call_input.delta", deltaEv); err != nil {
 							return err
 						}
 					}
 					doneEv := map[string]any{
 						"type":         "response.custom_tool_call_input.done",
-						"item_id":      itemID,
-						"output_index": payload["output_index"],
+						"item_id":      tracker.itemID,
+						"output_index": tracker.downOutIdx,
 						"input":        rawInput,
 					}
-					if seq, ok := payload["sequence_number"]; ok {
-						doneEv["sequence_number"] = seq
-					}
-					if err := dsWriteJSONSSE(w, flusher, "response.custom_tool_call_input.done", doneEv); err != nil {
+					if err := emitter.emit("response.custom_tool_call_input.done", doneEv); err != nil {
 						return err
 					}
 					continue
@@ -246,58 +886,206 @@ func streamRewriteDeepSeekResponses(
 						tracker.argsBuf.WriteString(fullArgs)
 					}
 					continue
+				case toolbridge.CallKindNamespaceFunc:
+					payload["item_id"] = tracker.itemID
+					payload["output_index"] = tracker.downOutIdx
+					if _, hasName := payload["name"]; hasName && tracker.origName != "" {
+						payload["name"] = tracker.origName
+					}
+					if err := emitter.emit(ev.Event, payload); err != nil {
+						return err
+					}
+					continue
 				}
 			}
-			if err := dsWriteJSONSSE(w, flusher, ev.Event, payload); err != nil {
+			remapPayloadOutIdx(payload)
+			if err := emitter.emit(ev.Event, payload); err != nil {
+				return err
+			}
+
+		case "response.custom_tool_call_input.done":
+			if inp, ok := payload["input"].(string); ok && inp != "" {
+				payload["input"] = toolbridge.SanitizeLeakedDSMLTail(inp)
+			}
+			remapPayloadOutIdx(payload)
+			if err := emitter.emit(ev.Event, payload); err != nil {
 				return err
 			}
 
 		case "response.output_item.done":
+			upIdx, hasUpIdx := dsIntVal(payload["output_index"])
 			if item, ok := payload["item"].(map[string]any); ok && item != nil {
+				iType, _ := item["type"].(string)
+				itemID, _ := item["id"].(string)
+
+				if iType == "message" && recoverDSML {
+					m := lookupMsg(itemID, upIdx, hasUpIdx)
+					removeMsg(m)
+					if m == nil {
+						if itemID == "" {
+							itemID = newID("msg")
+							item["id"] = itemID
+						}
+						m = &dsActiveStreamMessage{
+							itemID:      itemID,
+							upOutIdx:    upIdx,
+							hasUpOutIdx: hasUpIdx,
+							filter:      toolbridge.NewDSMLStreamFilter(tr.allowedToolNames, tr.toolMeta),
+						}
+					}
+					if err := finalizeMsgFilter(m, dsExtractMessageOutputText(item)); err != nil {
+						return err
+					}
+
+					if len(m.recoveredCalls) > 0 {
+						sawRecoveredDSML = true
+						dsSetMessageOutputText(item, m.emittedText.String())
+					}
+
+					shouldEmitMsg := m.itemEmitted || len(m.recoveredCalls) == 0 || dsMessageHasNonTextParts(item)
+					if shouldEmitMsg {
+						if err := ensureMsgAdded(m); err != nil {
+							return err
+						}
+						if m.partEmitted && !m.textDoneEmitted {
+							ci := m.textContentIdx
+							if ci == nil {
+								ci = 0
+							}
+							m.textDoneEmitted = true
+							if err := emitter.emit("response.output_text.done", map[string]any{
+								"type":          "response.output_text.done",
+								"item_id":       m.itemID,
+								"output_index":  m.downOutIdx,
+								"content_index": ci,
+								"text":          m.emittedText.String(),
+							}); err != nil {
+								return err
+							}
+						}
+						if m.partEmitted && !m.partDoneEmitted {
+							ci := m.textContentIdx
+							if ci == nil {
+								ci = 0
+							}
+							m.partDoneEmitted = true
+							if err := emitter.emit("response.content_part.done", map[string]any{
+								"type":          "response.content_part.done",
+								"item_id":       m.itemID,
+								"output_index":  m.downOutIdx,
+								"content_index": ci,
+								"part": map[string]any{
+									"type":        "output_text",
+									"text":        m.emittedText.String(),
+									"annotations": []any{},
+								},
+							}); err != nil {
+								return err
+							}
+						}
+						payload["output_index"] = m.downOutIdx
+						payload["item"] = item
+						rawCompletedOutputs = append(rawCompletedOutputs, dsCloneMap(item))
+						finalRewrittenOutputs = append(finalRewrittenOutputs, dsCloneMap(item))
+						if err := emitter.emit(ev.Event, payload); err != nil {
+							return err
+						}
+					}
+
+					for _, call := range m.recoveredCalls {
+						rawCall := dsRecoveredRawItem(call, tr.toolMeta)
+						rawCompletedOutputs = append(rawCompletedOutputs, rawCall)
+						rewrittenCall := dsRewriteOutputItem(rawCall, tr, cfg)
+						callOutIdx := allocOutIdx()
+						if err := dsEmitSynthesizedToolCall(emitter, callOutIdx, rewrittenCall); err != nil {
+							return err
+						}
+						finalRewrittenOutputs = append(finalRewrittenOutputs, dsCloneMap(rewrittenCall))
+					}
+					continue
+				}
+
+				tracker := lookupTool(itemID, upIdx, hasUpIdx)
+				removeTool(tracker)
+
+				if tracker != nil {
+					if itemID == "" && tracker.itemID != "" {
+						item["id"] = tracker.itemID
+					}
+					if cid, _ := item["call_id"].(string); cid == "" && tracker.callID != "" {
+						item["call_id"] = tracker.callID
+					}
+					if tracker.argsBuf.Len() > 0 {
+						if argsStr, _ := item["arguments"].(string); argsStr == "" {
+							item["arguments"] = tracker.argsBuf.String()
+						}
+					}
+				}
+				if iType == "function_call" {
+					if argsStr, _ := item["arguments"].(string); argsStr != "" {
+						item["arguments"] = toolbridge.RepairFunctionCallArguments(argsStr)
+					}
+				} else if iType == "custom_tool_call" {
+					if inp, _ := item["input"].(string); inp != "" {
+						item["input"] = toolbridge.SanitizeLeakedDSMLTail(inp)
+					}
+				}
+
 				rawItem := dsCloneMap(item)
 				rawCompletedOutputs = append(rawCompletedOutputs, rawItem)
 				if rawItem["type"] == "reasoning" {
-					if rid, _ := rawItem["id"].(string); rid != "" && cfg.SessionStore != nil {
-						cfg.SessionStore.SaveReasoning(rid, rawItem)
-					}
+					dsSaveReasoningItem(cfg.SessionStore, rawItem)
 				}
 
-				itemID, _ := item["id"].(string)
-				tracker := activeItems[itemID]
-				delete(activeItems, itemID)
-
-				if tracker != nil && tracker.argsBuf.Len() > 0 {
-					if argsStr, _ := item["arguments"].(string); argsStr == "" {
-						item["arguments"] = tracker.argsBuf.String()
-					}
-				}
-
-				rewritten := dsRewriteOutputItem(item, tr.toolMeta, cfg)
+				rewritten := dsRewriteOutputItem(item, tr, cfg)
+				var downOutIdx int
 				if tracker != nil && (tracker.kind == toolbridge.CallKindBuiltinApplyPatch ||
 					tracker.kind == toolbridge.CallKindLocalShell ||
 					tracker.kind == toolbridge.CallKindShell) {
+					downOutIdx = allocOutIdx()
 					addedItem := dsCloneMap(rewritten)
 					addedItem["status"] = "in_progress"
 					addedEv := map[string]any{
 						"type":         "response.output_item.added",
-						"output_index": payload["output_index"],
+						"output_index": downOutIdx,
 						"item":         addedItem,
 					}
-					if err := dsWriteJSONSSE(w, flusher, "response.output_item.added", addedEv); err != nil {
+					if err := emitter.emit("response.output_item.added", addedEv); err != nil {
 						return err
 					}
+				} else if tracker != nil && tracker.hasDownOutIdx {
+					downOutIdx = tracker.downOutIdx
+				} else {
+					downOutIdx = resolveOutIdx(upIdx, hasUpIdx)
 				}
+				payload["output_index"] = downOutIdx
 				payload["item"] = rewritten
+				finalRewrittenOutputs = append(finalRewrittenOutputs, dsCloneMap(rewritten))
 			}
-			if err := dsWriteJSONSSE(w, flusher, ev.Event, payload); err != nil {
+			if err := emitter.emit(ev.Event, payload); err != nil {
 				return err
 			}
 
 		case "response.reasoning_text.delta":
-			if err := dsWriteJSONSSE(w, flusher, ev.Event, payload); err != nil {
+			remapPayloadOutIdx(payload)
+			if err := emitter.emit(ev.Event, payload); err != nil {
 				return err
 			}
-			if cfg.MirrorReasoningToSummary {
+			if mirrorReasoning {
+				rk := reasoningKey(payload)
+				if !reasoningSummaryAdded[rk] {
+					reasoningSummaryAdded[rk] = true
+					partAdded := map[string]any{
+						"type":          "response.reasoning_summary_part.added",
+						"item_id":       payload["item_id"],
+						"output_index":  payload["output_index"],
+						"summary_index": 0,
+						"part":          map[string]any{"type": "summary_text", "text": ""},
+					}
+					if err := emitter.emit("response.reasoning_summary_part.added", partAdded); err != nil {
+						return err
+					}
+				}
 				mirror := map[string]any{
 					"type":          "response.reasoning_summary_text.delta",
 					"item_id":       payload["item_id"],
@@ -305,16 +1093,31 @@ func streamRewriteDeepSeekResponses(
 					"summary_index": 0,
 					"delta":         payload["delta"],
 				}
-				if err := dsWriteJSONSSE(w, flusher, "response.reasoning_summary_text.delta", mirror); err != nil {
+				if err := emitter.emit("response.reasoning_summary_text.delta", mirror); err != nil {
 					return err
 				}
 			}
 
 		case "response.reasoning_text.done":
-			if err := dsWriteJSONSSE(w, flusher, ev.Event, payload); err != nil {
+			remapPayloadOutIdx(payload)
+			if err := emitter.emit(ev.Event, payload); err != nil {
 				return err
 			}
-			if cfg.MirrorReasoningToSummary {
+			if mirrorReasoning {
+				rk := reasoningKey(payload)
+				if !reasoningSummaryAdded[rk] {
+					reasoningSummaryAdded[rk] = true
+					partAdded := map[string]any{
+						"type":          "response.reasoning_summary_part.added",
+						"item_id":       payload["item_id"],
+						"output_index":  payload["output_index"],
+						"summary_index": 0,
+						"part":          map[string]any{"type": "summary_text", "text": ""},
+					}
+					if err := emitter.emit("response.reasoning_summary_part.added", partAdded); err != nil {
+						return err
+					}
+				}
 				mirror := map[string]any{
 					"type":          "response.reasoning_summary_text.done",
 					"item_id":       payload["item_id"],
@@ -322,13 +1125,24 @@ func streamRewriteDeepSeekResponses(
 					"summary_index": 0,
 					"text":          payload["text"],
 				}
-				if err := dsWriteJSONSSE(w, flusher, "response.reasoning_summary_text.done", mirror); err != nil {
+				if err := emitter.emit("response.reasoning_summary_text.done", mirror); err != nil {
+					return err
+				}
+				partDone := map[string]any{
+					"type":          "response.reasoning_summary_part.done",
+					"item_id":       payload["item_id"],
+					"output_index":  payload["output_index"],
+					"summary_index": 0,
+					"part":          map[string]any{"type": "summary_text", "text": payload["text"]},
+				}
+				if err := emitter.emit("response.reasoning_summary_part.done", partDone); err != nil {
 					return err
 				}
 			}
 
 		default:
-			if err := dsWriteJSONSSE(w, flusher, ev.Event, payload); err != nil {
+			remapPayloadOutIdx(payload)
+			if err := emitter.emit(ev.Event, payload); err != nil {
 				return err
 			}
 		}
@@ -338,6 +1152,183 @@ func streamRewriteDeepSeekResponses(
 		dsSaveTurnToStore(cfg.SessionStore, capturedRespID, tr, rawCompletedOutputs)
 	}
 	return nil
+}
+
+func dsEmitSynthesizedToolCall(emitter *dsStreamEmitter, outputIndex int, rewritten map[string]any) error {
+	iType, _ := rewritten["type"].(string)
+	itemID, _ := rewritten["id"].(string)
+	if itemID == "" {
+		itemID = newID("fc")
+		rewritten["id"] = itemID
+	}
+
+	switch iType {
+	case "custom_tool_call":
+		rawInput, _ := rewritten["input"].(string)
+		added := dsCloneMap(rewritten)
+		added["status"] = "in_progress"
+		added["input"] = ""
+		if err := emitter.emit("response.output_item.added", map[string]any{
+			"type":         "response.output_item.added",
+			"output_index": outputIndex,
+			"item":         added,
+		}); err != nil {
+			return err
+		}
+		if rawInput != "" {
+			if err := emitter.emit("response.custom_tool_call_input.delta", map[string]any{
+				"type":         "response.custom_tool_call_input.delta",
+				"item_id":      itemID,
+				"output_index": outputIndex,
+				"delta":        rawInput,
+			}); err != nil {
+				return err
+			}
+		}
+		if err := emitter.emit("response.custom_tool_call_input.done", map[string]any{
+			"type":         "response.custom_tool_call_input.done",
+			"item_id":      itemID,
+			"output_index": outputIndex,
+			"input":        rawInput,
+		}); err != nil {
+			return err
+		}
+		return emitter.emit("response.output_item.done", map[string]any{
+			"type":         "response.output_item.done",
+			"output_index": outputIndex,
+			"item":         rewritten,
+		})
+
+	case "apply_patch_call", "local_shell_call", "shell_call":
+		added := dsCloneMap(rewritten)
+		added["status"] = "in_progress"
+		if err := emitter.emit("response.output_item.added", map[string]any{
+			"type":         "response.output_item.added",
+			"output_index": outputIndex,
+			"item":         added,
+		}); err != nil {
+			return err
+		}
+		return emitter.emit("response.output_item.done", map[string]any{
+			"type":         "response.output_item.done",
+			"output_index": outputIndex,
+			"item":         rewritten,
+		})
+
+	default:
+		args, _ := rewritten["arguments"].(string)
+		name, _ := rewritten["name"].(string)
+		added := dsCloneMap(rewritten)
+		added["status"] = "in_progress"
+		added["arguments"] = ""
+		if err := emitter.emit("response.output_item.added", map[string]any{
+			"type":         "response.output_item.added",
+			"output_index": outputIndex,
+			"item":         added,
+		}); err != nil {
+			return err
+		}
+		if args != "" {
+			if err := emitter.emit("response.function_call_arguments.delta", map[string]any{
+				"type":         "response.function_call_arguments.delta",
+				"item_id":      itemID,
+				"output_index": outputIndex,
+				"delta":        args,
+			}); err != nil {
+				return err
+			}
+		}
+		doneEv := map[string]any{
+			"type":         "response.function_call_arguments.done",
+			"item_id":      itemID,
+			"output_index": outputIndex,
+			"arguments":    args,
+		}
+		if name != "" {
+			doneEv["name"] = name
+		}
+		if err := emitter.emit("response.function_call_arguments.done", doneEv); err != nil {
+			return err
+		}
+		return emitter.emit("response.output_item.done", map[string]any{
+			"type":         "response.output_item.done",
+			"output_index": outputIndex,
+			"item":         rewritten,
+		})
+	}
+}
+
+func dsExtractMessageOutputText(item map[string]any) string {
+	switch c := item["content"].(type) {
+	case string:
+		return c
+	case []any:
+		var sb strings.Builder
+		for _, el := range c {
+			pm, ok := el.(map[string]any)
+			if !ok {
+				continue
+			}
+			pt, _ := pm["type"].(string)
+			if pt == "output_text" || pt == "text" {
+				if t, _ := pm["text"].(string); t != "" {
+					sb.WriteString(t)
+				}
+			}
+		}
+		return sb.String()
+	default:
+		return ""
+	}
+}
+
+func dsSetMessageOutputText(item map[string]any, cleanText string) {
+	switch c := item["content"].(type) {
+	case string:
+		item["content"] = cleanText
+	case []any:
+		out := make([]any, 0, len(c))
+		setFirst := false
+		for _, el := range c {
+			pm, ok := el.(map[string]any)
+			if !ok || pm == nil {
+				out = append(out, el)
+				continue
+			}
+			pt, _ := pm["type"].(string)
+			if pt == "output_text" || pt == "text" {
+				if !setFirst {
+					setFirst = true
+					pm["text"] = cleanText
+					anns, _ := pm["annotations"].([]any)
+					if cleanText != "" || len(anns) > 0 {
+						out = append(out, pm)
+					}
+				}
+				continue
+			}
+			out = append(out, pm)
+		}
+		item["content"] = out
+	}
+}
+
+func dsMessageHasNonTextParts(item map[string]any) bool {
+	parts, ok := item["content"].([]any)
+	if !ok {
+		return false
+	}
+	for _, el := range parts {
+		pm, ok := el.(map[string]any)
+		if !ok || pm == nil {
+			continue
+		}
+		pt, _ := pm["type"].(string)
+		if pt != "" && pt != "output_text" && pt != "text" {
+			return true
+		}
+	}
+	return false
 }
 
 func dsRewriteResponseObject(respObj map[string]any, tr *dsTransformedRequest, cfg DeepSeekConfig) {
@@ -354,7 +1345,7 @@ func dsRewriteResponseObject(respObj map[string]any, tr *dsTransformedRequest, c
 		rewritten := make([]any, 0, len(rawOut))
 		for _, el := range rawOut {
 			if m, ok := el.(map[string]any); ok {
-				rewritten = append(rewritten, dsRewriteOutputItem(m, tr.toolMeta, cfg))
+				rewritten = append(rewritten, dsRewriteOutputItem(m, tr, cfg))
 			} else {
 				rewritten = append(rewritten, el)
 			}
@@ -363,33 +1354,93 @@ func dsRewriteResponseObject(respObj map[string]any, tr *dsTransformedRequest, c
 	}
 }
 
-func dsRewriteOutputItem(item map[string]any, meta *toolbridge.ToolMeta, cfg DeepSeekConfig) map[string]any {
+func dsSaveReasoningItem(sessStore *toolbridge.SessionStore, rawItem map[string]any) string {
+	if sessStore == nil || rawItem == nil {
+		return ""
+	}
+	rid, _ := rawItem["id"].(string)
+	if rid == "" {
+		rid = newID("rs")
+		rawItem["id"] = rid
+	}
+	encToken := "r2c_rs_" + rid
+	sessStore.SaveReasoning(rid, rawItem)
+	sessStore.SaveReasoning(encToken, rawItem)
+	return encToken
+}
+
+func dsRewriteOutputItem(item map[string]any, tr *dsTransformedRequest, cfg DeepSeekConfig) map[string]any {
 	if item == nil {
 		return nil
 	}
+	var meta *toolbridge.ToolMeta
+	mirrorReasoning := cfg.MirrorReasoningToSummary
+	wantsEncrypted := false
+	if tr != nil {
+		meta = tr.toolMeta
+		if tr.wantsReasoningSummary {
+			mirrorReasoning = true
+		}
+		wantsEncrypted = tr.wantsEncryptedReasoning
+	}
+
 	cp := dsCloneMap(item)
 	iType, _ := cp["type"].(string)
 
-	if iType == "reasoning" && cfg.MirrorReasoningToSummary {
+	if iType == "reasoning" {
+		hasReasoningText := false
+		var texts []string
 		if rawContent, ok := cp["content"].([]any); ok && len(rawContent) > 0 {
-			var texts []string
 			for _, p := range rawContent {
 				if pm, ok := p.(map[string]any); ok {
 					if t, _ := pm["text"].(string); t != "" {
 						texts = append(texts, t)
+						hasReasoningText = true
 					}
 				}
 			}
-			if len(texts) > 0 {
-				cp["summary"] = []any{
-					map[string]any{"type": "summary_text", "text": strings.Join(texts, "\n")},
+		}
+		if mirrorReasoning && len(texts) > 0 {
+			cp["summary"] = []any{
+				map[string]any{"type": "summary_text", "text": strings.Join(texts, "\n")},
+			}
+		}
+		if wantsEncrypted && hasReasoningText && cfg.SessionStore != nil {
+			if _, hasEnc := cp["encrypted_content"]; !hasEnc {
+				encToken := dsSaveReasoningItem(cfg.SessionStore, dsCloneMap(item))
+				if encToken != "" {
+					if cp["id"] == nil || cp["id"] == "" {
+						cp["id"] = strings.TrimPrefix(encToken, "r2c_rs_")
+					}
+					cp["encrypted_content"] = encToken
 				}
 			}
 		}
 		return cp
 	}
 
-	if iType != "function_call" || meta == nil {
+	if iType == "custom_tool_call" {
+		if inp, _ := cp["input"].(string); inp != "" {
+			cp["input"] = toolbridge.SanitizeLeakedDSMLTail(inp)
+		}
+		if meta != nil {
+			if name, _ := cp["name"].(string); name != "" {
+				if orig, ok := meta.RenamedFuncs[name]; ok && orig != "" {
+					cp["name"] = orig
+				}
+			}
+		}
+		return cp
+	}
+
+	if iType != "function_call" {
+		return cp
+	}
+
+	if argsStr, _ := cp["arguments"].(string); argsStr != "" {
+		cp["arguments"] = toolbridge.RepairFunctionCallArguments(argsStr)
+	}
+	if meta == nil {
 		return cp
 	}
 
@@ -411,9 +1462,7 @@ func dsSaveTurnToStore(sessStore *toolbridge.SessionStore, respID string, tr *ds
 	}
 	for _, it := range rawOutputs {
 		if it["type"] == "reasoning" {
-			if rid, _ := it["id"].(string); rid != "" {
-				sessStore.SaveReasoning(rid, it)
-			}
+			dsSaveReasoningItem(sessStore, it)
 		}
 	}
 	if respID == "" {
@@ -423,10 +1472,11 @@ func dsSaveTurnToStore(sessStore *toolbridge.SessionStore, respID string, tr *ds
 	history = append(history, tr.normalizedInputs...)
 	history = append(history, rawOutputs...)
 	sessStore.SaveSession(&toolbridge.SessionSnapshot{
-		ResponseID:   respID,
-		Instructions: tr.instructions,
-		HistoryItems: history,
-		ToolMeta:     tr.toolMeta,
+		ResponseID:       respID,
+		Instructions:     tr.instructions,
+		HistoryItems:     history,
+		ToolMeta:         tr.toolMeta,
+		AllowedToolNames: tr.allowedToolNames,
 	})
 }
 

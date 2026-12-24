@@ -346,7 +346,7 @@ func TestDeepSeekMode_ConflictAutoRetryAndStreamingTools(t *testing.T) {
 			map[string]any{"type": "custom", "name": "sql_runner"},
 			map[string]any{"type": "namespace", "name": "git", "tools": []any{map[string]any{"type": "function", "name": "status", "defer_loading": true}}},
 			map[string]any{"type": "local_shell"},
-			map[string]any{"type": "tool_search", "execution": "server"},
+			map[string]any{"type": "tool_search", "execution": "client"},
 		},
 	}
 	b, _ := json.Marshal(reqBody)
@@ -873,5 +873,878 @@ func TestDualMode_DedicatedDeepSeekClientAndRedirectProtection(t *testing.T) {
 	}
 	if chatTransportHits.Load() != 1 || dsTransportHits.Load() != 1 {
 		t.Fatalf("expected isolated transports: chat=%d ds=%d", chatTransportHits.Load(), dsTransportHits.Load())
+	}
+}
+
+func TestDeepSeekMode_DSMLRecovery_StreamingExecScreenshotAndTurn2(t *testing.T) {
+	const jsPayload = "const cmds = [\n  [\"system\", \"sw_vers; uname -a\"],\n  [\"cpu\", \"sysctl -n hw.ncpu 2>/dev/null || true\"],\n];\nconsole.log(`### ${cmds.length}\\n${cmds[0][0]}`);"
+	const prose = "我会查看当前 Mac 的硬件、系统和磁盘概况，结果会按实际可用的信息列出。"
+	dsmlLeak := prose + "\n\n<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"exec\">\n<｜｜DSML｜｜ parameter name=\"input\" string=\"true\">" + jsPayload + "</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>"
+
+	var turn atomic.Int32
+	var turn2Body map[string]any
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if turn.Add(1) == 1 {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher := w.(http.Flusher)
+			emit := func(evType string, data map[string]any) {
+				data["type"] = evType
+				b, _ := marshalJSONNoEscape(data)
+				_ = writeSSEFrame(w, flusher, sseFrame{Event: evType, Data: string(b)})
+			}
+
+			emit("response.created", map[string]any{
+				"response": map[string]any{"id": "resp_dsml_1", "model": "deepseek-flash", "status": "in_progress"},
+			})
+			emit("response.output_item.added", map[string]any{
+				"output_index": 0,
+				"item":         map[string]any{"type": "message", "id": "msg_1", "role": "assistant", "status": "in_progress", "content": []any{}},
+			})
+			emit("response.content_part.added", map[string]any{
+				"item_id":       "msg_1",
+				"output_index":  0,
+				"content_index": 0,
+				"part":          map[string]any{"type": "output_text", "text": "", "annotations": []any{}},
+			})
+			// Stream across awkward small rune chunks splitting fullwidth DSML delimiters.
+			runes := []rune(dsmlLeak)
+			for i := 0; i < len(runes); i += 2 {
+				end := i + 2
+				if end > len(runes) {
+					end = len(runes)
+				}
+				emit("response.output_text.delta", map[string]any{
+					"item_id":       "msg_1",
+					"output_index":  0,
+					"content_index": 0,
+					"delta":         string(runes[i:end]),
+				})
+			}
+			emit("response.output_text.done", map[string]any{
+				"item_id":       "msg_1",
+				"output_index":  0,
+				"content_index": 0,
+				"text":          dsmlLeak,
+			})
+			emit("response.content_part.done", map[string]any{
+				"item_id":       "msg_1",
+				"output_index":  0,
+				"content_index": 0,
+				"part":          map[string]any{"type": "output_text", "text": dsmlLeak, "annotations": []any{}},
+			})
+			emit("response.output_item.done", map[string]any{
+				"output_index": 0,
+				"item": map[string]any{
+					"type":   "message",
+					"id":     "msg_1",
+					"role":   "assistant",
+					"status": "completed",
+					"content": []any{
+						map[string]any{"type": "output_text", "text": dsmlLeak, "annotations": []any{}},
+					},
+				},
+			})
+			emit("response.completed", map[string]any{
+				"response": map[string]any{
+					"id":     "resp_dsml_1",
+					"model":  "deepseek-flash",
+					"status": "completed",
+					"output": []any{
+						map[string]any{
+							"type":   "message",
+							"id":     "msg_1",
+							"role":   "assistant",
+							"status": "completed",
+							"content": []any{
+								map[string]any{"type": "output_text", "text": dsmlLeak, "annotations": []any{}},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+
+		turn2Body = body
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":     "resp_dsml_2",
+			"object": "response",
+			"model":  "deepseek-flash",
+			"status": "completed",
+			"output": []any{
+				map[string]any{
+					"type":   "message",
+					"id":     "msg_2",
+					"role":   "assistant",
+					"status": "completed",
+					"content": []any{
+						map[string]any{"type": "output_text", "text": "Mac overview complete."},
+					},
+				},
+			},
+		})
+	}))
+	defer upstream.Close()
+
+	handler, err := New(Config{
+		UpstreamURL:  upstream.URL,
+		UpstreamMode: ModeDeepSeekResponses,
+		DeepSeek: DeepSeekConfig{
+			TargetModel:          "deepseek-flash",
+			RestoreResponseModel: true,
+			SessionStore:         toolbridge.NewSessionStore(time.Hour, 100),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req1 := map[string]any{
+		"model":  "gpt-6-luna",
+		"stream": true,
+		"input":  "查看当前 Mac 的硬件概况",
+		"tools": []any{
+			map[string]any{"type": "custom", "name": "exec", "description": "Execute JS code in Codex code mode."},
+			map[string]any{"type": "custom", "name": "apply_patch"},
+		},
+	}
+	b1, _ := json.Marshal(req1)
+	rec1 := httptest.NewRecorder()
+	handler.ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/deepseek/v1/responses", bytes.NewReader(b1)))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("turn1 status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+
+	if strings.Contains(rec1.Body.String(), "DSML") {
+		t.Fatalf("raw DSML leaked into SSE stream:\n%s", rec1.Body.String())
+	}
+
+	reader := newSSEFrameReader(bytes.NewReader(rec1.Body.Bytes()), 1<<20)
+	var textDeltas strings.Builder
+	var customDeltas strings.Builder
+	var customCallID string
+	var customDoneInput string
+	var completedOutput []any
+	var lastSeq int64 = -1
+
+	for {
+		ev, err := reader.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		var p map[string]any
+		if err := json.Unmarshal([]byte(ev.Data), &p); err != nil {
+			t.Fatal(err)
+		}
+		seq := int64(p["sequence_number"].(float64))
+		if seq != lastSeq+1 {
+			t.Fatalf("non-monotonic sequence_number: got %d after %d (event %v)", seq, lastSeq, p["type"])
+		}
+		lastSeq = seq
+
+		switch p["type"] {
+		case "response.output_text.delta":
+			textDeltas.WriteString(p["delta"].(string))
+		case "response.custom_tool_call_input.delta":
+			customDeltas.WriteString(p["delta"].(string))
+		case "response.custom_tool_call_input.done":
+			customDoneInput = p["input"].(string)
+		case "response.output_item.done":
+			item := p["item"].(map[string]any)
+			if item["type"] == "custom_tool_call" {
+				if item["name"] != "exec" || item["input"] != jsPayload {
+					t.Fatalf("unexpected recovered custom_tool_call: %+v", item)
+				}
+				customCallID, _ = item["call_id"].(string)
+				if p["output_index"].(float64) != 1 {
+					t.Fatalf("custom_tool_call output_index = %v, want 1", p["output_index"])
+				}
+			}
+		case "response.completed":
+			resp := p["response"].(map[string]any)
+			if resp["model"] != "gpt-6-luna" {
+				t.Fatalf("model = %v, want gpt-6-luna", resp["model"])
+			}
+			completedOutput = resp["output"].([]any)
+		}
+	}
+
+	if textDeltas.String() != prose {
+		t.Fatalf("textDeltas = %q, want %q", textDeltas.String(), prose)
+	}
+	if customDeltas.String() != jsPayload || customDoneInput != jsPayload {
+		t.Fatalf("custom input mismatch: deltas=%q done=%q", customDeltas.String(), customDoneInput)
+	}
+	if customCallID == "" {
+		t.Fatal("expected non-empty call_id on recovered custom_tool_call")
+	}
+	if len(completedOutput) != 2 {
+		t.Fatalf("expected 2 output items in response.completed, got %+v", completedOutput)
+	}
+	if completedOutput[1].(map[string]any)["call_id"] != customCallID {
+		t.Fatalf("response.completed call_id mismatch: %+v vs %q", completedOutput[1], customCallID)
+	}
+
+	// Turn 2: previous_response_id continuation with custom_tool_call_output
+	req2 := map[string]any{
+		"model":                "gpt-6-luna",
+		"previous_response_id": "resp_dsml_1",
+		"input": []any{
+			map[string]any{"type": "custom_tool_call_output", "call_id": customCallID, "output": "### system\nmacOS 15"},
+		},
+	}
+	b2, _ := json.Marshal(req2)
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/deepseek/v1/responses", bytes.NewReader(b2)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("turn2 status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+	in2 := turn2Body["input"].([]any)
+	// user message, clean assistant message, function_call(exec), function_call_output
+	if len(in2) != 4 {
+		t.Fatalf("turn2 input len = %d: %+v", len(in2), in2)
+	}
+	if in2[2].(map[string]any)["type"] != "function_call" || in2[2].(map[string]any)["name"] != "exec" {
+		t.Fatalf("turn2 stitched call = %+v", in2[2])
+	}
+	if in2[3].(map[string]any)["type"] != "function_call_output" || in2[3].(map[string]any)["call_id"] != customCallID {
+		t.Fatalf("turn2 stitched output = %+v", in2[3])
+	}
+}
+
+func TestDeepSeekMode_DSMLRecovery_PureDSMLAndNonStream(t *testing.T) {
+	pureDSML := "<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name=\"exec\"><｜｜DSML｜｜ parameter name=\"input\" string=\"true\">console.log('hi')</｜｜DSML｜｜ parameter></｜｜DSML｜｜ invoke></｜｜DSML｜｜ calls>"
+	multiDSML := "Patching now.\n\n<｜DSML｜ calls>\n" +
+		"<｜DSML｜ invoke name=\"apply_patch\"><｜DSML｜ parameter name=\"input\" string=\"true\">*** Begin Patch\n*** End Patch</｜DSML｜ parameter></｜DSML｜ invoke>\n" +
+		"<｜DSML｜ invoke name=\"git__status\"></｜DSML｜ invoke>\n" +
+		"</｜DSML｜ calls>"
+
+	var reqCount atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := reqCount.Add(1)
+		if n == 1 {
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher := w.(http.Flusher)
+			emit := func(evType string, data map[string]any) {
+				data["type"] = evType
+				b, _ := marshalJSONNoEscape(data)
+				_ = writeSSEFrame(w, flusher, sseFrame{Event: evType, Data: string(b)})
+			}
+			emit("response.created", map[string]any{"response": map[string]any{"id": "resp_pure", "model": "deepseek-flash", "status": "in_progress"}})
+			emit("response.output_item.added", map[string]any{"output_index": 0, "item": map[string]any{"type": "message", "id": "msg_p", "role": "assistant", "content": []any{}}})
+			emit("response.content_part.added", map[string]any{"item_id": "msg_p", "output_index": 0, "content_index": 0, "part": map[string]any{"type": "output_text", "text": ""}})
+			emit("response.output_text.delta", map[string]any{"item_id": "msg_p", "output_index": 0, "content_index": 0, "delta": pureDSML})
+			emit("response.output_text.done", map[string]any{"item_id": "msg_p", "output_index": 0, "content_index": 0, "text": pureDSML})
+			emit("response.content_part.done", map[string]any{"item_id": "msg_p", "output_index": 0, "content_index": 0, "part": map[string]any{"type": "output_text", "text": pureDSML}})
+			emit("response.output_item.done", map[string]any{"output_index": 0, "item": map[string]any{"type": "message", "id": "msg_p", "role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": pureDSML}}}})
+			emit("response.completed", map[string]any{"response": map[string]any{"id": "resp_pure", "model": "deepseek-flash", "status": "completed", "output": []any{map[string]any{"type": "message", "id": "msg_p", "role": "assistant", "content": []any{map[string]any{"type": "output_text", "text": pureDSML}}}}}})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":     "resp_ns",
+			"object": "response",
+			"model":  "deepseek-flash",
+			"status": "completed",
+			"output": []any{
+				map[string]any{
+					"type":   "message",
+					"id":     "msg_ns",
+					"role":   "assistant",
+					"status": "completed",
+					"content": []any{
+						map[string]any{"type": "output_text", "text": multiDSML},
+					},
+				},
+			},
+		})
+	}))
+	defer upstream.Close()
+
+	handler, err := New(Config{
+		UpstreamURL:  upstream.URL,
+		UpstreamMode: ModeDeepSeekResponses,
+		DeepSeek:     DeepSeekConfig{TargetModel: "deepseek-flash", RestoreResponseModel: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Pure DSML stream must NOT emit an empty message item.
+	b1, _ := json.Marshal(map[string]any{
+		"model":  "gpt-6-luna",
+		"stream": true,
+		"input":  "run",
+		"tools":  []any{map[string]any{"type": "custom", "name": "exec"}},
+	})
+	rec1 := httptest.NewRecorder()
+	handler.ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/deepseek/v1/responses", bytes.NewReader(b1)))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+	if strings.Contains(rec1.Body.String(), `"type":"message"`) {
+		t.Fatalf("pure DSML response should omit empty message item:\n%s", rec1.Body.String())
+	}
+	if !strings.Contains(rec1.Body.String(), `"type":"custom_tool_call"`) || !strings.Contains(rec1.Body.String(), `"output_index":0`) {
+		t.Fatalf("expected custom_tool_call at output_index 0:\n%s", rec1.Body.String())
+	}
+
+	// 2. Non-stream recovery with native custom apply_patch + namespace git__status.
+	b2, _ := json.Marshal(map[string]any{
+		"model": "gpt-6-luna",
+		"input": "patch and check git",
+		"tools": []any{
+			map[string]any{"type": "custom", "name": "apply_patch"},
+			map[string]any{"type": "namespace", "name": "git", "tools": []any{map[string]any{"type": "function", "name": "status"}}},
+		},
+	})
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/deepseek/v1/responses", bytes.NewReader(b2)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("non-stream status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+	var out2 map[string]any
+	if err := json.Unmarshal(rec2.Body.Bytes(), &out2); err != nil {
+		t.Fatal(err)
+	}
+	items := out2["output"].([]any)
+	if len(items) != 3 {
+		t.Fatalf("expected 3 output items (msg + apply_patch + git.status), got %+v", items)
+	}
+	if items[0].(map[string]any)["content"].([]any)[0].(map[string]any)["text"] != "Patching now." {
+		t.Fatalf("unexpected cleaned msg: %+v", items[0])
+	}
+	if items[1].(map[string]any)["type"] != "custom_tool_call" || items[1].(map[string]any)["name"] != "apply_patch" {
+		t.Fatalf("expected native custom_tool_call apply_patch: %+v", items[1])
+	}
+	if items[2].(map[string]any)["type"] != "function_call" || items[2].(map[string]any)["name"] != "status" || items[2].(map[string]any)["namespace"] != "git" {
+		t.Fatalf("expected namespace function_call git.status: %+v", items[2])
+	}
+
+	// 3. tool_choice: "none" disables DSML recovery.
+	b3, _ := json.Marshal(map[string]any{
+		"model":       "gpt-6-luna",
+		"input":       "explain dsml",
+		"tool_choice": "none",
+		"tools": []any{
+			map[string]any{"type": "custom", "name": "apply_patch"},
+			map[string]any{"type": "namespace", "name": "git", "tools": []any{map[string]any{"type": "function", "name": "status"}}},
+		},
+	})
+	rec3 := httptest.NewRecorder()
+	handler.ServeHTTP(rec3, httptest.NewRequest(http.MethodPost, "/deepseek/v1/responses", bytes.NewReader(b3)))
+	if rec3.Code != http.StatusOK || !strings.Contains(rec3.Body.String(), "DSML") {
+		t.Fatalf("tool_choice=none should not recover DSML: %d %s", rec3.Code, rec3.Body.String())
+	}
+}
+
+func TestDeepSeekMode_StreamToolLookupByOutputIndexAndInputPairing(t *testing.T) {
+	var seenReq map[string]any
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&seenReq)
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		emit := func(evType string, data map[string]any) {
+			data["type"] = evType
+			b, _ := marshalJSONNoEscape(data)
+			_ = writeSSEFrame(w, flusher, sseFrame{Event: evType, Data: string(b)})
+		}
+		emit("response.created", map[string]any{"response": map[string]any{"id": "resp_idx", "model": "deepseek-flash", "status": "in_progress"}})
+		// Omit item.id on added and omit item_id on delta/done — must still match via output_index!
+		emit("response.output_item.added", map[string]any{
+			"output_index": 0,
+			"item":         map[string]any{"type": "function_call", "call_id": "call_ex", "name": "exec", "arguments": ""},
+		})
+		emit("response.function_call_arguments.delta", map[string]any{
+			"output_index": 0,
+			"delta":        `{"input":"1+1"}`,
+		})
+		emit("response.function_call_arguments.done", map[string]any{
+			"output_index": 0,
+			"arguments":    `{"input":"1+1"}`,
+		})
+		emit("response.output_item.done", map[string]any{
+			"output_index": 0,
+			"item":         map[string]any{"type": "function_call", "call_id": "call_ex", "name": "exec", "arguments": `{"input":"1+1"}`},
+		})
+		emit("response.output_item.added", map[string]any{
+			"output_index": 1,
+			"item":         map[string]any{"type": "function_call", "id": "fc_ns", "call_id": "call_ns", "name": "git__status", "arguments": ""},
+		})
+		emit("response.function_call_arguments.done", map[string]any{
+			"output_index": 1,
+			"item_id":      "fc_ns",
+			"name":         "git__status",
+			"arguments":    `{}`,
+		})
+		emit("response.output_item.done", map[string]any{
+			"output_index": 1,
+			"item":         map[string]any{"type": "function_call", "id": "fc_ns", "call_id": "call_ns", "name": "git__status", "arguments": `{}`},
+		})
+		emit("response.completed", map[string]any{"response": map[string]any{"id": "resp_idx", "model": "deepseek-flash", "status": "completed", "output": []any{}}})
+	}))
+	defer upstream.Close()
+
+	handler, err := New(Config{
+		UpstreamURL:  upstream.URL,
+		UpstreamMode: ModeDeepSeekResponses,
+		DeepSeek:     DeepSeekConfig{TargetModel: "deepseek-flash", RestoreResponseModel: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Send input with:
+	// 1) a displaced output after an intervening user message (must move right after call)
+	// 2) a dangling call without output (must synthesize fallback output)
+	reqBody := map[string]any{
+		"model":  "gpt-6-luna",
+		"stream": true,
+		"tools": []any{
+			map[string]any{"type": "custom", "name": "exec"},
+			map[string]any{"type": "namespace", "name": "git", "tools": []any{map[string]any{"type": "function", "name": "status"}}},
+		},
+		"input": []any{
+			map[string]any{"type": "message", "role": "user", "content": "start"},
+			map[string]any{"type": "custom_tool_call", "call_id": "c1", "name": "exec", "input": "a()"},
+			map[string]any{"type": "message", "role": "user", "content": "intervening steering"},
+			map[string]any{"type": "custom_tool_call_output", "call_id": "c1", "output": "ok1"},
+			map[string]any{"type": "custom_tool_call", "call_id": "c2", "name": "exec", "input": "b()"},
+			map[string]any{"type": "message", "role": "user", "content": "after interrupt"},
+		},
+	}
+	b, _ := json.Marshal(reqBody)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/deepseek/v1/responses", bytes.NewReader(b)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Verify input pairing/reordering sent to DeepSeek.
+	in := seenReq["input"].([]any)
+	if len(in) != 7 {
+		t.Fatalf("expected 7 normalized input items, got %d: %+v", len(in), in)
+	}
+	if in[1].(map[string]any)["type"] != "function_call" || in[2].(map[string]any)["type"] != "function_call_output" || in[2].(map[string]any)["call_id"] != "c1" {
+		t.Fatalf("c1 output was not moved immediately after c1 call: %+v", in)
+	}
+	if in[4].(map[string]any)["type"] != "function_call" || in[5].(map[string]any)["type"] != "function_call_output" || in[5].(map[string]any)["call_id"] != "c2" {
+		t.Fatalf("c2 missing synthetic output immediately after c2 call: %+v", in)
+	}
+
+	// Verify streaming tool rewrite worked without item_id and rewrote namespace name on done.
+	sse := rec.Body.String()
+	for _, want := range []string{
+		"event: response.custom_tool_call_input.delta",
+		`"delta":"1+1"`,
+		"event: response.custom_tool_call_input.done",
+		`"input":"1+1"`,
+		`"name":"status"`,
+	} {
+		if !strings.Contains(sse, want) {
+			t.Fatalf("SSE missing %q:\n%s", want, sse)
+		}
+	}
+	if strings.Contains(sse, `"name":"git__status"`) {
+		t.Fatalf("leaked flattened namespace name git__status:\n%s", sse)
+	}
+}
+
+func TestDeepSeekMode_ChatAndMessages_DSMLRecovery(t *testing.T) {
+	dsml := "Checking.\n\n<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name=\"get_info\"><｜｜DSML｜｜ parameter name=\"target\" string=\"true\">mac</｜｜DSML｜｜ parameter></｜｜DSML｜｜ invoke></｜｜DSML｜｜ calls>"
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		stream, _ := body["stream"].(bool)
+
+		switch r.URL.Path {
+		case "/v1/chat/completions":
+			if stream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				flusher := w.(http.Flusher)
+				runes := []rune(dsml)
+				for i := 0; i < len(runes); i += 3 {
+					end := i + 3
+					if end > len(runes) {
+						end = len(runes)
+					}
+					chunk, _ := marshalJSONNoEscape(map[string]any{
+						"id": "chatcmpl-dsml", "object": "chat.completion.chunk", "created": 1, "model": "deepseek-flash",
+						"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": string(runes[i:end])}, "finish_reason": nil}},
+					})
+					_ = writeSSEFrame(w, flusher, sseFrame{Data: string(chunk)})
+				}
+				_ = writeSSEFrame(w, flusher, sseFrame{Data: `{"id":"chatcmpl-dsml","object":"chat.completion.chunk","created":1,"model":"deepseek-flash","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`})
+				_ = writeSSEFrame(w, flusher, sseFrame{Data: `[DONE]`})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "chatcmpl-ns", "model": "deepseek-flash",
+				"choices": []any{map[string]any{"index": 0, "message": map[string]any{"role": "assistant", "content": dsml}, "finish_reason": "stop"}},
+			})
+
+		case "/anthropic/v1/messages":
+			if stream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				flusher := w.(http.Flusher)
+				_ = writeSSEFrame(w, flusher, sseFrame{Event: "message_start", Data: `{"type":"message_start","message":{"id":"msg_a","type":"message","role":"assistant","model":"deepseek-flash","content":[]}}`})
+				_ = writeSSEFrame(w, flusher, sseFrame{Event: "content_block_start", Data: `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`})
+				runes := []rune(dsml)
+				for i := 0; i < len(runes); i += 3 {
+					end := i + 3
+					if end > len(runes) {
+						end = len(runes)
+					}
+					d, _ := marshalJSONNoEscape(map[string]any{
+						"type": "content_block_delta", "index": 0,
+						"delta": map[string]any{"type": "text_delta", "text": string(runes[i:end])},
+					})
+					_ = writeSSEFrame(w, flusher, sseFrame{Event: "content_block_delta", Data: string(d)})
+				}
+				_ = writeSSEFrame(w, flusher, sseFrame{Event: "content_block_stop", Data: `{"type":"content_block_stop","index":0}`})
+				_ = writeSSEFrame(w, flusher, sseFrame{Event: "message_delta", Data: `{"type":"message_delta","delta":{"stop_reason":"end_turn"}}`})
+				_ = writeSSEFrame(w, flusher, sseFrame{Event: "message_stop", Data: `{"type":"message_stop"}`})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "msg_ns", "type": "message", "role": "assistant", "model": "deepseek-flash",
+				"stop_reason": "end_turn",
+				"content":     []any{map[string]any{"type": "text", "text": dsml}},
+			})
+		}
+	}))
+	defer upstream.Close()
+
+	handler, err := New(Config{
+		UpstreamURL:  upstream.URL,
+		UpstreamMode: ModeDeepSeekResponses,
+		DeepSeek:     DeepSeekConfig{TargetModel: "deepseek-flash", RestoreResponseModel: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Chat streaming
+	chatReq := `{"model":"gpt-6-luna","stream":true,"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"get_info","parameters":{"type":"object","properties":{"target":{"type":"string"}}}}}]}`
+	recCS := httptest.NewRecorder()
+	handler.ServeHTTP(recCS, httptest.NewRequest(http.MethodPost, "/deepseek/v1/chat/completions", strings.NewReader(chatReq)))
+	if recCS.Code != http.StatusOK || strings.Contains(recCS.Body.String(), "DSML") || !strings.Contains(recCS.Body.String(), `"tool_calls"`) || !strings.Contains(recCS.Body.String(), `"finish_reason":"tool_calls"`) {
+		t.Fatalf("chat stream DSML recovery failed: %d\n%s", recCS.Code, recCS.Body.String())
+	}
+
+	// 2. Chat non-streaming
+	chatNSReq := `{"model":"gpt-6-luna","stream":false,"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"get_info","parameters":{"type":"object","properties":{"target":{"type":"string"}}}}}]}`
+	recCN := httptest.NewRecorder()
+	handler.ServeHTTP(recCN, httptest.NewRequest(http.MethodPost, "/deepseek/v1/chat/completions", strings.NewReader(chatNSReq)))
+	if recCN.Code != http.StatusOK || strings.Contains(recCN.Body.String(), "DSML") || !strings.Contains(recCN.Body.String(), `"finish_reason":"tool_calls"`) || !strings.Contains(recCN.Body.String(), `"name":"get_info"`) {
+		t.Fatalf("chat non-stream DSML recovery failed: %d\n%s", recCN.Code, recCN.Body.String())
+	}
+
+	// 3. Messages streaming
+	msgSReq := `{"model":"claude-sonnet-4-5","stream":true,"max_tokens":100,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"get_info","input_schema":{"type":"object","properties":{"target":{"type":"string"}}}}]}`
+	recMS := httptest.NewRecorder()
+	handler.ServeHTTP(recMS, httptest.NewRequest(http.MethodPost, "/deepseek/v1/messages", strings.NewReader(msgSReq)))
+	if recMS.Code != http.StatusOK || strings.Contains(recMS.Body.String(), "DSML") || !strings.Contains(recMS.Body.String(), `"type":"tool_use"`) || !strings.Contains(recMS.Body.String(), `"stop_reason":"tool_use"`) {
+		t.Fatalf("messages stream DSML recovery failed: %d\n%s", recMS.Code, recMS.Body.String())
+	}
+
+	// 4. Messages non-streaming
+	msgNReq := `{"model":"claude-sonnet-4-5","stream":false,"max_tokens":100,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"get_info","input_schema":{"type":"object","properties":{"target":{"type":"string"}}}}]}`
+	recMN := httptest.NewRecorder()
+	handler.ServeHTTP(recMN, httptest.NewRequest(http.MethodPost, "/deepseek/v1/messages", strings.NewReader(msgNReq)))
+	if recMN.Code != http.StatusOK || strings.Contains(recMN.Body.String(), "DSML") || !strings.Contains(recMN.Body.String(), `"type":"tool_use"`) || !strings.Contains(recMN.Body.String(), `"stop_reason":"tool_use"`) {
+		t.Fatalf("messages non-stream DSML recovery failed: %d\n%s", recMN.Code, recMN.Body.String())
+	}
+}
+
+func TestDeepSeekMode_TransparentClientCompatibility(t *testing.T) {
+	var turn atomic.Int32
+	var turn1Req, turn2Req map[string]any
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch turn.Add(1) {
+		case 1:
+			turn1Req = body
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher := w.(http.Flusher)
+			emit := func(evType string, data map[string]any) {
+				data["type"] = evType
+				b, _ := marshalJSONNoEscape(data)
+				_ = writeSSEFrame(w, flusher, sseFrame{Event: evType, Data: string(b)})
+			}
+			emit("response.created", map[string]any{"response": map[string]any{"id": "resp_t1", "model": "deepseek-flash", "status": "in_progress"}})
+			emit("response.output_item.added", map[string]any{"output_index": 0, "item": map[string]any{"type": "reasoning", "id": "rs_opaque_1", "content": []any{}}})
+			emit("response.reasoning_text.delta", map[string]any{"item_id": "rs_opaque_1", "output_index": 0, "delta": "Checking MCP tool."})
+			emit("response.reasoning_text.done", map[string]any{"item_id": "rs_opaque_1", "output_index": 0, "text": "Checking MCP tool."})
+			emit("response.output_item.done", map[string]any{
+				"output_index": 0,
+				"item": map[string]any{
+					"type": "reasoning", "id": "rs_opaque_1",
+					"content": []any{map[string]any{"type": "reasoning_text", "text": "Checking MCP tool."}},
+				},
+			})
+			// Upstream invokes the sanitized MCP function name and leaks trailing DSML on arguments!
+			emit("response.output_item.added", map[string]any{
+				"output_index": 1,
+				"item":         map[string]any{"type": "function_call", "id": "fc_mcp", "call_id": "call_mcp", "name": "mcp_github_search", "arguments": ""},
+			})
+			emit("response.function_call_arguments.done", map[string]any{
+				"output_index": 1,
+				"item_id":      "fc_mcp",
+				"name":         "mcp_github_search",
+				"arguments":    `{"q":"codex"}</｜｜DSML｜｜ parameter></｜｜DSML｜｜ invoke>`,
+			})
+			emit("response.output_item.done", map[string]any{
+				"output_index": 1,
+				"item": map[string]any{
+					"type":      "function_call",
+					"id":        "fc_mcp",
+					"call_id":   "call_mcp",
+					"name":      "mcp_github_search",
+					"arguments": `{"q":"codex"}</｜｜DSML｜｜ parameter></｜｜DSML｜｜ invoke>`,
+				},
+			})
+			emit("response.completed", map[string]any{
+				"response": map[string]any{
+					"id":     "resp_t1",
+					"model":  "deepseek-flash",
+					"status": "completed",
+					"output": []any{
+						map[string]any{"type": "reasoning", "id": "rs_opaque_1", "content": []any{map[string]any{"type": "reasoning_text", "text": "Checking MCP tool."}}},
+						map[string]any{"type": "function_call", "id": "fc_mcp", "call_id": "call_mcp", "name": "mcp_github_search", "arguments": `{"q":"codex"}`},
+					},
+				},
+			})
+		case 2:
+			turn2Req = body
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "resp_t2", "object": "response", "model": "deepseek-flash", "status": "completed", "output": []any{},
+			})
+		}
+	}))
+	defer upstream.Close()
+
+	handler, err := New(Config{
+		UpstreamURL:  upstream.URL,
+		UpstreamMode: ModeDeepSeekResponses,
+		DeepSeek: DeepSeekConfig{
+			TargetModel:          "deepseek-flash",
+			RestoreResponseModel: true,
+			SessionStore:         toolbridge.NewSessionStore(time.Hour, 100),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 1: Unmodified Codex client sends server-side tool_search, dotted MCP function name,
+	// reasoning.summary="auto", and include=["reasoning.encrypted_content"].
+	req1 := map[string]any{
+		"model":     "gpt-6-luna",
+		"stream":    true,
+		"store":     false,
+		"include":   []any{"reasoning.encrypted_content"},
+		"reasoning": map[string]any{"effort": "high", "summary": "auto"},
+		"input":     "search repos",
+		"tools": []any{
+			map[string]any{"type": "tool_search", "execution": "server"},
+			map[string]any{
+				"type":          "function",
+				"name":          "mcp.github.search",
+				"defer_loading": true,
+				"parameters":    map[string]any{"type": "object"},
+			},
+		},
+	}
+	b1, _ := json.Marshal(req1)
+	rec1 := httptest.NewRecorder()
+	handler.ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/deepseek/v1/responses", bytes.NewReader(b1)))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("turn1 status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+
+	// Verify server-side tool_search was converted to eager loading and dotted name was sanitized.
+	upTools := turn1Req["tools"].([]any)
+	if len(upTools) != 1 {
+		t.Fatalf("expected server tool_search dropped and only eager function kept, got %+v", upTools)
+	}
+	fn0 := upTools[0].(map[string]any)
+	if fn0["name"] != "mcp_github_search" {
+		t.Fatalf("expected sanitized tool name mcp_github_search, got %+v", fn0)
+	}
+	if _, hasDefer := fn0["defer_loading"]; hasDefer {
+		t.Fatalf("expected defer_loading stripped when server tool_search dropped: %+v", fn0)
+	}
+	if fn0["parameters"].(map[string]any)["properties"] == nil {
+		t.Fatalf("expected empty properties object injected on object schema: %+v", fn0["parameters"])
+	}
+
+	// Verify SSE emitted spec-compliant reasoning_summary_part.{added,done}, synthetic encrypted_content,
+	// restored original MCP tool name "mcp.github.search", and repaired JSON arguments without DSML!
+	sse := rec1.Body.String()
+	for _, want := range []string{
+		"event: response.reasoning_summary_part.added",
+		"event: response.reasoning_summary_text.delta",
+		"event: response.reasoning_summary_text.done",
+		"event: response.reasoning_summary_part.done",
+		`"encrypted_content":"r2c_rs_rs_opaque_1"`,
+		`"name":"mcp.github.search"`,
+		`"arguments":"{\"q\":\"codex\"}"`,
+	} {
+		if !strings.Contains(sse, want) {
+			t.Fatalf("SSE missing %q:\n%s", want, sse)
+		}
+	}
+	if strings.Contains(sse, "DSML") {
+		t.Fatalf("DSML tail leaked into SSE:\n%s", sse)
+	}
+
+	// Turn 2: Stateless client drops reasoning.id and reasoning.content, echoing ONLY encrypted_content!
+	// And replays function_call with original dotted name "mcp.github.search".
+	req2 := map[string]any{
+		"model": "gpt-6-luna",
+		"tools": []any{
+			map[string]any{"type": "function", "name": "mcp.github.search", "parameters": map[string]any{"type": "object"}},
+		},
+		"input": []any{
+			map[string]any{"type": "message", "role": "user", "content": "search repos"},
+			map[string]any{"type": "reasoning", "encrypted_content": "r2c_rs_rs_opaque_1"},
+			map[string]any{"type": "function_call", "call_id": "call_mcp", "name": "mcp.github.search", "arguments": `{"q":"codex"}`},
+			map[string]any{"type": "function_call_output", "call_id": "call_mcp", "output": "ok"},
+		},
+	}
+	b2, _ := json.Marshal(req2)
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/deepseek/v1/responses", bytes.NewReader(b2)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("turn2 status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+
+	in2 := turn2Req["input"].([]any)
+	if len(in2) != 4 {
+		t.Fatalf("turn2 input len = %d: %+v", len(in2), in2)
+	}
+	r2 := in2[1].(map[string]any)
+	if r2["type"] != "reasoning" || r2["content"].([]any)[0].(map[string]any)["text"] != "Checking MCP tool." {
+		t.Fatalf("turn2 failed to restore reasoning via encrypted_content without id: %+v", r2)
+	}
+	fc2 := in2[2].(map[string]any)
+	if fc2["name"] != "mcp_github_search" {
+		t.Fatalf("turn2 failed to re-sanitize replayed function_call name: %+v", fc2)
+	}
+}
+
+func TestDeepSeekMode_V4ProModelAwareAndProgressiveDowngrades(t *testing.T) {
+	var v4ProReq map[string]any
+	var flashAttempts atomic.Int32
+	var flashFinalReq map[string]any
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["model"] == "deepseek-v4-pro" {
+			v4ProReq = body
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "resp_pro", "object": "response", "model": "deepseek-v4-pro", "status": "completed", "output": []any{}})
+			return
+		}
+		switch flashAttempts.Add(1) {
+		case 1:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":{"message":"deepseek_web_search is not supported on this endpoint"}}`)
+		case 2:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":{"message":"web_search cannot be used with custom tools"}}`)
+		default:
+			flashFinalReq = body
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "resp_ok", "object": "response", "model": "deepseek-flash", "status": "completed", "output": []any{}})
+		}
+	}))
+	defer upstream.Close()
+
+	// 1. deepseek-v4-pro proactively converts developer->system, strips images, drops tool_search, uses native web_search.
+	hPro, err := New(Config{
+		UpstreamURL:  upstream.URL,
+		UpstreamMode: ModeDeepSeekResponses,
+		DeepSeek:     DeepSeekConfig{TargetModel: "deepseek-v4-pro", MapWebSearch: true, EnableReadURL: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proBody, _ := json.Marshal(map[string]any{
+		"model": "gpt-6-luna",
+		"tools": []any{
+			map[string]any{"type": "web_search"},
+			map[string]any{"type": "tool_search", "execution": "client"},
+			map[string]any{"type": "function", "name": "ping", "defer_loading": true},
+		},
+		"input": []any{
+			map[string]any{"type": "message", "role": "developer", "content": "follow policy"},
+			map[string]any{"type": "message", "role": "user", "content": []any{
+				map[string]any{"type": "input_text", "text": "look at this"},
+				map[string]any{"type": "input_image", "image_url": "data:image/png;base64,AAA"},
+			}},
+		},
+	})
+	recPro := httptest.NewRecorder()
+	hPro.ServeHTTP(recPro, httptest.NewRequest(http.MethodPost, "/deepseek/v1/responses", bytes.NewReader(proBody)))
+	if recPro.Code != http.StatusOK {
+		t.Fatalf("pro status=%d body=%s", recPro.Code, recPro.Body.String())
+	}
+	proIn := v4ProReq["input"].([]any)
+	if proIn[0].(map[string]any)["role"] != "system" {
+		t.Fatalf("expected developer promoted to system on v4-pro: %+v", proIn[0])
+	}
+	userParts := proIn[1].(map[string]any)["content"].([]any)
+	if userParts[1].(map[string]any)["type"] != "input_text" || userParts[1].(map[string]any)["text"] != "[image omitted]" {
+		t.Fatalf("expected image stripped on text-only v4-pro: %+v", userParts)
+	}
+	proTools := v4ProReq["tools"].([]any)
+	if proTools[0].(map[string]any)["type"] != "web_search" {
+		t.Fatalf("expected native web_search on v4-pro, got %+v", proTools)
+	}
+
+	// 2. Progressive web_search downgrade across 3 attempts until accepted.
+	hFlash, err := New(Config{
+		UpstreamURL:  upstream.URL,
+		UpstreamMode: ModeDeepSeekResponses,
+		DeepSeek:     DeepSeekConfig{TargetModel: "deepseek-flash", MapWebSearch: true, EnableReadURL: true, ConflictStrategy: "auto"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	flBody, _ := json.Marshal(map[string]any{
+		"model": "gpt-6-luna",
+		"input": "hi",
+		"tools": []any{
+			map[string]any{"type": "web_search"},
+			map[string]any{"type": "function", "name": "ping"},
+		},
+	})
+	recFl := httptest.NewRecorder()
+	hFlash.ServeHTTP(recFl, httptest.NewRequest(http.MethodPost, "/deepseek/v1/responses", bytes.NewReader(flBody)))
+	if recFl.Code != http.StatusOK || flashAttempts.Load() != 3 {
+		t.Fatalf("progressive downgrade failed: status=%d attempts=%d body=%s", recFl.Code, flashAttempts.Load(), recFl.Body.String())
+	}
+	finalTools := flashFinalReq["tools"].([]any)
+	if len(finalTools) != 1 || finalTools[0].(map[string]any)["name"] != "ping" {
+		t.Fatalf("expected conflicting web_search stripped on final retry, got %+v", finalTools)
 	}
 }

@@ -208,18 +208,65 @@ func isJSONSpace(c byte) bool {
 
 // ExtractWrappedCustomInput parses the JSON object produced by a bridged
 // custom tool function call (`{"input": "..."}`) and returns the raw freeform
-// payload string. If the model emitted raw non-JSON text, it returns argsJSON.
+// payload string. It also handles nested `{"arguments": {"input": "..."}}`
+// wrappers, single-key string wrappers (`{"code": "..."}`), truncated JSON
+// strings, and stray trailing DSML closing tags.
 func ExtractWrappedCustomInput(argsJSON string) string {
+	cleaned := SanitizeLeakedDSMLTail(argsJSON)
+	if extracted, ok := extractCustomInputFromJSON(cleaned); ok {
+		return SanitizeLeakedDSMLTail(extracted)
+	}
+	// Fallback for truncated JSON like `{"input":"const x = 1;...`
+	if strings.HasPrefix(strings.TrimSpace(cleaned), "{") {
+		var ext JSONInputExtractor
+		if partial := ext.Feed(cleaned); partial != "" {
+			return SanitizeLeakedDSMLTail(partial)
+		}
+	}
+	return cleaned
+}
+
+func extractCustomInputFromJSON(raw string) (string, bool) {
 	var obj map[string]any
-	if err := json.Unmarshal([]byte(argsJSON), &obj); err == nil {
-		if v, ok := obj["input"]; ok {
-			if s, ok := v.(string); ok {
-				return s
-			}
-			if b, err := json.Marshal(v); err == nil {
-				return string(b)
+	if err := json.Unmarshal([]byte(raw), &obj); err != nil || obj == nil {
+		return "", false
+	}
+	return extractCustomInputFromMap(obj, 0)
+}
+
+func extractCustomInputFromMap(obj map[string]any, depth int) (string, bool) {
+	if obj == nil || depth > 2 {
+		return "", false
+	}
+	if v, ok := obj["input"]; ok {
+		if s, ok := v.(string); ok {
+			return s, true
+		}
+		if b, err := json.Marshal(v); err == nil {
+			return string(b), true
+		}
+	}
+	// Handle nested {"arguments": {"input": "..."}} or {"args": {"input": "..."}}
+	for _, wrapperKey := range []string{"arguments", "args"} {
+		if nested, ok := obj[wrapperKey]; ok {
+			switch nv := nested.(type) {
+			case map[string]any:
+				if s, ok := extractCustomInputFromMap(nv, depth+1); ok {
+					return s, true
+				}
+			case string:
+				if s, ok := extractCustomInputFromJSON(nv); ok {
+					return s, true
+				}
 			}
 		}
 	}
-	return argsJSON
+	if len(obj) == 1 {
+		for _, v := range obj {
+			if s, ok := v.(string); ok {
+				return s, true
+			}
+		}
+	}
+	return "", false
 }

@@ -11,11 +11,12 @@ import (
 // produced by a completed response ID, allowing stateful previous_response_id
 // continuations against a stateless upstream.
 type SessionSnapshot struct {
-	ResponseID   string
-	Instructions string
-	HistoryItems []map[string]any
-	ToolMeta     *ToolMeta
-	UpdatedAt    time.Time
+	ResponseID       string
+	Instructions     string
+	HistoryItems     []map[string]any
+	ToolMeta         *ToolMeta
+	AllowedToolNames map[string]bool
+	UpdatedAt        time.Time
 }
 
 type reasoningRecord struct {
@@ -65,11 +66,12 @@ func (s *SessionStore) SaveSession(snap *SessionSnapshot) {
 		return
 	}
 	copied := &SessionSnapshot{
-		ResponseID:   snap.ResponseID,
-		Instructions: snap.Instructions,
-		HistoryItems: deepCloneItems(snap.HistoryItems),
-		ToolMeta:     snap.ToolMeta.Clone(),
-		UpdatedAt:    time.Now(),
+		ResponseID:       snap.ResponseID,
+		Instructions:     snap.Instructions,
+		HistoryItems:     deepCloneItems(snap.HistoryItems),
+		ToolMeta:         snap.ToolMeta.Clone(),
+		AllowedToolNames: cloneStringSet(snap.AllowedToolNames),
+		UpdatedAt:        time.Now(),
 	}
 
 	s.mu.Lock()
@@ -104,11 +106,12 @@ func (s *SessionStore) GetSession(responseID string) (*SessionSnapshot, bool) {
 	}
 	s.sessionOrder.MoveToFront(el)
 	return &SessionSnapshot{
-		ResponseID:   snap.ResponseID,
-		Instructions: snap.Instructions,
-		HistoryItems: deepCloneItems(snap.HistoryItems),
-		ToolMeta:     snap.ToolMeta.Clone(),
-		UpdatedAt:    snap.UpdatedAt,
+		ResponseID:       snap.ResponseID,
+		Instructions:     snap.Instructions,
+		HistoryItems:     deepCloneItems(snap.HistoryItems),
+		ToolMeta:         snap.ToolMeta.Clone(),
+		AllowedToolNames: cloneStringSet(snap.AllowedToolNames),
+		UpdatedAt:        snap.UpdatedAt,
 	}, true
 }
 
@@ -174,6 +177,19 @@ func evictLocked(m map[string]*list.Element, order *list.List, limit int) {
 		order.Remove(back)
 		delete(m, entry.key)
 	}
+}
+
+func cloneStringSet(m map[string]bool) map[string]bool {
+	if len(m) == 0 {
+		return nil
+	}
+	cp := make(map[string]bool, len(m))
+	for k, v := range m {
+		if v {
+			cp[k] = true
+		}
+	}
+	return cp
 }
 
 func deepCloneItems(items []map[string]any) []map[string]any {

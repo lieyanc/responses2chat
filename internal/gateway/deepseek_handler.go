@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/lieyan/responses2chat/internal/toolbridge"
 )
 
 // DeepSeekRootURL normalizes a configured base URL (either https://api.deepseek.com
@@ -93,9 +95,9 @@ func (h *Handler) handleDeepSeekResponses(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Transparent conflict/schema downgrade retry (up to 2 incremental steps)
+	// Transparent conflict/schema downgrade retry (up to 3 incremental steps)
 	// before writing any status or SSE bytes to the downstream caller.
-	for attempt := 0; attempt < 2 &&
+	for attempt := 0; attempt < 3 &&
 		(upstreamResp.StatusCode == http.StatusBadRequest || upstreamResp.StatusCode == http.StatusUnprocessableEntity) &&
 		h.deepseek.ConflictStrategy != "never_wrap"; attempt++ {
 
@@ -114,8 +116,8 @@ func (h *Handler) handleDeepSeekResponses(w http.ResponseWriter, r *http.Request
 			return
 		}
 
-		h.logger.Printf("deepseek_responses: retrying (attempt=%d status=%d wrap_apply_patch=%t disable_tool_search=%t strip_strict=%t strip_custom_desc=%t)",
-			attempt+1, upstreamResp.StatusCode, retryFlags.wrapApplyPatch, retryFlags.disableToolSearch, retryFlags.stripStrict, retryFlags.stripCustomDesc)
+		h.logger.Printf("deepseek_responses: retrying (attempt=%d status=%d wrap_apply_patch=%t disable_tool_search=%t strip_strict=%t strip_custom_desc=%t disable_read_url=%t plain_web_search=%t disable_web_search=%t strip_images=%t)",
+			attempt+1, upstreamResp.StatusCode, retryFlags.wrapApplyPatch, retryFlags.disableToolSearch, retryFlags.stripStrict, retryFlags.stripCustomDesc, retryFlags.disableReadURL, retryFlags.fallbackPlainWebSearch, retryFlags.disableWebSearch, retryFlags.stripImages)
 
 		retryTR, rErr := transformDeepSeekResponsesRequest(rawReq, h.deepseek, retryFlags, h.logger)
 		if rErr != nil {
@@ -201,7 +203,7 @@ func (h *Handler) handleDeepSeekChatCompletions(w http.ResponseWriter, r *http.R
 
 	origModel, _ := rawReq["model"].(string)
 	stream, _ := rawReq["stream"].(bool)
-	sanitized, hasStrict := h.transformDeepSeekChatRequest(rawReq, false)
+	sanitized, hasStrict, allowedTools, toolChoiceNone := h.transformDeepSeekChatRequest(rawReq, false)
 
 	upstreamCtx := r.Context()
 	if !stream {
@@ -249,7 +251,7 @@ func (h *Handler) handleDeepSeekChatCompletions(w http.ResponseWriter, r *http.R
 		_ = resp.Body.Close()
 		lower := strings.ToLower(string(errBody))
 		if readErr == nil && (strings.Contains(lower, "strict") || strings.Contains(lower, "schema")) {
-			retryReq, _ := h.transformDeepSeekChatRequest(rawReq, true)
+			retryReq, _, retryAllowed, retryNone := h.transformDeepSeekChatRequest(rawReq, true)
 			retryResp, rErr := send(retryReq)
 			if rErr != nil {
 				if r.Context().Err() != nil {
@@ -258,6 +260,8 @@ func (h *Handler) handleDeepSeekChatCompletions(w http.ResponseWriter, r *http.R
 				writeAPIError(w, http.StatusBadGateway, "upstream request failed", "upstream_error", nil)
 				return
 			}
+			allowedTools = retryAllowed
+			toolChoiceNone = retryNone
 			resp = retryResp
 		} else {
 			copyEndToEndHeaders(w.Header(), resp.Header)
@@ -289,21 +293,10 @@ func (h *Handler) handleDeepSeekChatCompletions(w http.ResponseWriter, r *http.R
 		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache, no-transform")
 		w.WriteHeader(resp.StatusCode)
-		flusher, _ := w.(http.Flusher)
-		reader := newSSEFrameReader(resp.Body, h.maxUpstreamBodySize)
-		for {
-			ev, err := reader.Next()
-			if err != nil {
-				return
-			}
-			trimmed := strings.TrimSpace(ev.Data)
-			if h.deepseek.RestoreResponseModel && origModel != "" && trimmed != "" && trimmed != "[DONE]" {
-				ev.Data = string(dsRewriteTopLevelModel([]byte(trimmed), origModel))
-			}
-			if writeErr := writeSSEFrame(w, flusher, ev); writeErr != nil {
-				return
-			}
+		if err := streamRewriteDeepSeekChat(w, resp.Body, origModel, h.deepseek.RestoreResponseModel, allowedTools, toolChoiceNone, h.maxUpstreamBodySize); err != nil && r.Context().Err() == nil {
+			h.logger.Printf("deepseek_chat stream relay failed: %s", logField(err.Error()))
 		}
+		return
 	}
 
 	respBytes, err := readLimited(resp.Body, h.maxUpstreamBodySize)
@@ -315,9 +308,7 @@ func (h *Handler) handleDeepSeekChatCompletions(w http.ResponseWriter, r *http.R
 		writeAPIError(w, http.StatusBadGateway, "failed to read upstream response", "upstream_error", nil)
 		return
 	}
-	if h.deepseek.RestoreResponseModel && origModel != "" {
-		respBytes = dsRewriteTopLevelModel(respBytes, origModel)
-	}
+	respBytes = dsRewriteChatNonStreamResponse(respBytes, origModel, h.deepseek.RestoreResponseModel, allowedTools, toolChoiceNone)
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(respBytes)
@@ -343,7 +334,7 @@ func (h *Handler) handleDeepSeekMessages(w http.ResponseWriter, r *http.Request)
 
 	origModel, _ := rawReq["model"].(string)
 	stream, _ := rawReq["stream"].(bool)
-	sanitized := h.transformDeepSeekMessagesRequest(rawReq)
+	sanitized, allowedTools, toolChoiceNone := h.transformDeepSeekMessagesRequest(rawReq)
 
 	encoded, err := encodeJSONLimited(sanitized, h.maxBodySize)
 	if err != nil {
@@ -415,28 +406,10 @@ func (h *Handler) handleDeepSeekMessages(w http.ResponseWriter, r *http.Request)
 		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache, no-transform")
 		w.WriteHeader(resp.StatusCode)
-		flusher, _ := w.(http.Flusher)
-		reader := newSSEFrameReader(resp.Body, h.maxUpstreamBodySize)
-		for {
-			ev, err := reader.Next()
-			if err != nil {
-				return
-			}
-			trimmed := strings.TrimSpace(ev.Data)
-			if h.deepseek.RestoreResponseModel && origModel != "" && trimmed != "" {
-				if obj, jErr := decodeJSONObject(strings.NewReader(trimmed)); jErr == nil && obj["type"] == "message_start" {
-					if msg, ok := obj["message"].(map[string]any); ok {
-						msg["model"] = origModel
-						if b, mErr := marshalJSONNoEscape(obj); mErr == nil {
-							ev.Data = string(b)
-						}
-					}
-				}
-			}
-			if writeErr := writeSSEFrame(w, flusher, ev); writeErr != nil {
-				return
-			}
+		if err := streamRewriteDeepSeekMessages(w, resp.Body, origModel, h.deepseek.RestoreResponseModel, allowedTools, toolChoiceNone, h.maxUpstreamBodySize); err != nil && r.Context().Err() == nil {
+			h.logger.Printf("deepseek_messages stream relay failed: %s", logField(err.Error()))
 		}
+		return
 	}
 
 	respBytes, err := readLimited(resp.Body, h.maxUpstreamBodySize)
@@ -448,9 +421,7 @@ func (h *Handler) handleDeepSeekMessages(w http.ResponseWriter, r *http.Request)
 		writeAnthropicAPIError(w, http.StatusBadGateway, "api_error", "failed to read upstream response")
 		return
 	}
-	if h.deepseek.RestoreResponseModel && origModel != "" {
-		respBytes = dsRewriteTopLevelModel(respBytes, origModel)
-	}
+	respBytes = dsRewriteMessagesNonStreamResponse(respBytes, origModel, h.deepseek.RestoreResponseModel, allowedTools, toolChoiceNone)
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(respBytes)
@@ -506,7 +477,7 @@ var dsUnsupportedChatFields = []string{
 	"web_search_options",
 }
 
-func (h *Handler) transformDeepSeekChatRequest(raw map[string]any, stripStrict bool) (map[string]any, bool) {
+func (h *Handler) transformDeepSeekChatRequest(raw map[string]any, stripStrict bool) (map[string]any, bool, map[string]bool, bool) {
 	req := dsCloneMap(raw)
 	origModel, _ := req["model"].(string)
 	req["model"] = h.deepseek.resolveTargetModel(origModel)
@@ -569,6 +540,7 @@ func (h *Handler) transformDeepSeekChatRequest(raw map[string]any, stripStrict b
 	hasStrict := false
 	addedWS := false
 	addedReadURL := false
+	allowedTools := make(map[string]bool)
 	if rawTools, ok := req["tools"].([]any); ok {
 		outTools := make([]any, 0, len(rawTools)+2)
 		for _, el := range rawTools {
@@ -580,6 +552,9 @@ func (h *Handler) transformDeepSeekChatRequest(raw map[string]any, stripStrict b
 			switch tType {
 			case "function":
 				if fn, ok := t["function"].(map[string]any); ok {
+					if name, _ := fn["name"].(string); name != "" {
+						allowedTools[name] = true
+					}
 					if _, hasParams := fn["parameters"]; !hasParams {
 						fn["parameters"] = map[string]any{"type": "object", "properties": map[string]any{}}
 					}
@@ -596,18 +571,18 @@ func (h *Handler) transformDeepSeekChatRequest(raw map[string]any, stripStrict b
 				if name == "" {
 					name, _ = t["name"].(string)
 				}
-				desc, _ := customDef["description"].(string)
+				srcForDesc := customDef
+				if srcForDesc == nil {
+					srcForDesc = t
+				}
 				if name != "" {
+					allowedTools[name] = true
 					outTools = append(outTools, map[string]any{
 						"type": "function",
 						"function": map[string]any{
 							"name":        name,
-							"description": desc,
-							"parameters": map[string]any{
-								"type":       "object",
-								"properties": map[string]any{"input": map[string]any{"type": "string"}},
-								"required":   []any{"input"},
-							},
+							"description": toolbridge.WrappedCustomDescription(name, srcForDesc),
+							"parameters":  toolbridge.WrappedCustomParameters(),
 						},
 					})
 				}
@@ -634,6 +609,7 @@ func (h *Handler) transformDeepSeekChatRequest(raw map[string]any, stripStrict b
 		}
 		if len(outTools) == 0 {
 			delete(req, "tools")
+			delete(req, "tool_choice")
 		} else {
 			req["tools"] = outTools
 		}
@@ -645,7 +621,10 @@ func (h *Handler) transformDeepSeekChatRequest(raw map[string]any, stripStrict b
 		req["tools"] = ws
 	}
 
-	if tc, ok := req["tool_choice"].(map[string]any); ok {
+	toolChoiceNone := false
+	if tcStr, ok := req["tool_choice"].(string); ok && tcStr == "none" {
+		toolChoiceNone = true
+	} else if tc, ok := req["tool_choice"].(map[string]any); ok {
 		tType, _ := tc["type"].(string)
 		if tType == "web_search" || tType == "deepseek_web_search" || tType == "deepseek_read_url" {
 			req["tool_choice"] = "auto"
@@ -655,14 +634,15 @@ func (h *Handler) transformDeepSeekChatRequest(raw map[string]any, stripStrict b
 	for _, f := range dsUnsupportedChatFields {
 		delete(req, f)
 	}
-	return req, hasStrict
+	return req, hasStrict, allowedTools, toolChoiceNone
 }
 
-func (h *Handler) transformDeepSeekMessagesRequest(raw map[string]any) map[string]any {
+func (h *Handler) transformDeepSeekMessagesRequest(raw map[string]any) (map[string]any, map[string]bool, bool) {
 	req := dsCloneMap(raw)
 	origModel, _ := req["model"].(string)
 	req["model"] = h.deepseek.resolveTargetModel(origModel)
 
+	allowedTools := make(map[string]bool)
 	if rawTools, ok := req["tools"].([]any); ok && len(rawTools) > 0 {
 		outTools := make([]any, 0, len(rawTools)+1)
 		addedWS := false
@@ -696,17 +676,23 @@ func (h *Handler) transformDeepSeekMessagesRequest(raw map[string]any) map[strin
 				}
 				continue
 			}
+			if tName != "" {
+				allowedTools[tName] = true
+			}
 			outTools = append(outTools, t)
 		}
 		req["tools"] = outTools
 	}
 
+	toolChoiceNone := false
 	if tc, ok := req["tool_choice"].(map[string]any); ok {
-		if name, _ := tc["name"].(string); name == "deepseek_web_search" || name == "deepseek_read_url" || strings.HasPrefix(name, "web_search") {
+		if tType, _ := tc["type"].(string); tType == "none" {
+			toolChoiceNone = true
+		} else if name, _ := tc["name"].(string); name == "deepseek_web_search" || name == "deepseek_read_url" || strings.HasPrefix(name, "web_search") {
 			req["tool_choice"] = map[string]any{"type": "auto"}
 		}
 	}
-	return req
+	return req, allowedTools, toolChoiceNone
 }
 
 func dsComputeDowngradeFlags(curr dsTransformFlags, tr *dsTransformedRequest, errBody string) (dsTransformFlags, bool) {
@@ -722,7 +708,7 @@ func dsComputeDowngradeFlags(curr dsTransformFlags, tr *dsTransformedRequest, er
 		}
 	}
 	if tr.hasToolSearch && !curr.disableToolSearch {
-		if strings.Contains(lower, "tool_search") || strings.Contains(lower, "defer_loading") ||
+		if strings.Contains(lower, "tool_search") || strings.Contains(lower, "defer_loading") || strings.Contains(lower, "execution") ||
 			(tr.hasWebSearch && (strings.Contains(lower, "not supported") || strings.Contains(lower, "together"))) {
 			next.disableToolSearch = true
 			changed = true
@@ -731,6 +717,32 @@ func dsComputeDowngradeFlags(curr dsTransformFlags, tr *dsTransformedRequest, er
 	if tr.hasStrictTools && !curr.stripStrict {
 		if strings.Contains(lower, "strict") || strings.Contains(lower, "schema") || strings.Contains(lower, "additionalproperties") {
 			next.stripStrict = true
+			changed = true
+		}
+	}
+	if tr.hasImages && !curr.stripImages {
+		if strings.Contains(lower, "image") || strings.Contains(lower, "multimodal") || strings.Contains(lower, "vision") {
+			next.stripImages = true
+			changed = true
+		}
+	}
+	if tr.hasReadURL && !curr.disableReadURL {
+		if strings.Contains(lower, "deepseek_read_url") || strings.Contains(lower, "read_url") {
+			next.disableReadURL = true
+			changed = true
+		}
+	}
+	if !changed && tr.hasDeepSeekWebSearch && !curr.fallbackPlainWebSearch {
+		if strings.Contains(lower, "deepseek_web_search") && (strings.Contains(lower, "not supported") || strings.Contains(lower, "unsupported") || strings.Contains(lower, "invalid")) {
+			next.fallbackPlainWebSearch = true
+			next.disableReadURL = true
+			changed = true
+		}
+	}
+	if !changed && tr.hasWebSearch && !curr.disableWebSearch {
+		if strings.Contains(lower, "web_search") || strings.Contains(lower, "deepseek_web_search") || strings.Contains(lower, "read_url") {
+			next.disableWebSearch = true
+			next.disableReadURL = true
 			changed = true
 		}
 	}

@@ -24,6 +24,9 @@ type NamespaceTarget struct {
 // outputs and replay multi-turn tool calls cleanly.
 type ToolMeta struct {
 	WrappedCustomTools map[string]bool            // custom tool names bridged via function wrapper
+	NativeCustomTools  map[string]bool            // custom tool names forwarded natively (e.g. apply_patch)
+	RenamedFuncs       map[string]string          // sanitized upstream name -> original client tool name
+	SanitizedByOrig    map[string]string          // original client tool name -> sanitized upstream name
 	NamespaceByFlat    map[string]NamespaceTarget // flattened name -> original namespace + name
 	FlatByNamespaceKey map[string]string          // "ns\x00name" -> flattened name
 	BuiltinApplyPatch  string                     // bridged function name if {"type":"apply_patch"} was present
@@ -34,6 +37,9 @@ type ToolMeta struct {
 func NewToolMeta() *ToolMeta {
 	return &ToolMeta{
 		WrappedCustomTools: make(map[string]bool),
+		NativeCustomTools:  make(map[string]bool),
+		RenamedFuncs:       make(map[string]string),
+		SanitizedByOrig:    make(map[string]string),
 		NamespaceByFlat:    make(map[string]NamespaceTarget),
 		FlatByNamespaceKey: make(map[string]string),
 	}
@@ -46,6 +52,15 @@ func (m *ToolMeta) Clone() *ToolMeta {
 	cp := NewToolMeta()
 	for k, v := range m.WrappedCustomTools {
 		cp.WrappedCustomTools[k] = v
+	}
+	for k, v := range m.NativeCustomTools {
+		cp.NativeCustomTools[k] = v
+	}
+	for k, v := range m.RenamedFuncs {
+		cp.RenamedFuncs[k] = v
+	}
+	for k, v := range m.SanitizedByOrig {
+		cp.SanitizedByOrig[k] = v
 	}
 	for k, v := range m.NamespaceByFlat {
 		cp.NamespaceByFlat[k] = v
@@ -65,6 +80,8 @@ func (m *ToolMeta) HasBridges() bool {
 		return false
 	}
 	return len(m.WrappedCustomTools) > 0 ||
+		len(m.NativeCustomTools) > 0 ||
+		len(m.RenamedFuncs) > 0 ||
 		len(m.NamespaceByFlat) > 0 ||
 		m.BuiltinApplyPatch != "" ||
 		m.LocalShellFunc != "" ||
@@ -104,8 +121,15 @@ func (m *ToolMeta) ClassifyFunctionCall(name string) (kind CallKind, origName, n
 		}
 		return CallKindNamespaceFunc, nsTarget.Name, nsTarget.Namespace
 	}
-	if m.WrappedCustomTools[name] {
-		return CallKindWrappedCustom, name, ""
+	if m.WrappedCustomTools[name] || m.NativeCustomTools[name] {
+		orig := name
+		if mapped, ok := m.RenamedFuncs[name]; ok && mapped != "" {
+			orig = mapped
+		}
+		return CallKindWrappedCustom, orig, ""
+	}
+	if orig, ok := m.RenamedFuncs[name]; ok && orig != "" && orig != name {
+		return CallKindNamespaceFunc, orig, ""
 	}
 	return CallKindNative, name, ""
 }
@@ -225,6 +249,41 @@ func MakeFlatNamespaceName(ns, name string, used map[string]bool) string {
 	return candidate
 }
 
+// IsValidFunctionName reports whether s already conforms to DeepSeek/OpenAI
+// strict function name constraints (^[A-Za-z0-9_-]{1,128}$).
+func IsValidFunctionName(s string) bool {
+	if len(s) == 0 || len(s) > 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// MakeSafeFunctionName sanitizes name to match ^[A-Za-z0-9_-]{1,128}$ and
+// avoids collisions with names already in used.
+func MakeSafeFunctionName(name string, used map[string]bool) string {
+	base := SanitizeIdentifier(name)
+	if len(base) > 128 {
+		base = base[:128]
+	}
+	candidate := base
+	for i := 2; used[candidate]; i++ {
+		suffix := fmt.Sprintf("_%d", i)
+		maxBase := 128 - len(suffix)
+		if len(base) > maxBase {
+			candidate = base[:maxBase] + suffix
+		} else {
+			candidate = base + suffix
+		}
+	}
+	return candidate
+}
+
 // SanitizeIdentifier replaces characters outside [A-Za-z0-9_-] with underscores.
 func SanitizeIdentifier(s string) string {
 	var b strings.Builder
@@ -267,6 +326,9 @@ func WrappedCustomDescription(name string, tool map[string]any) string {
 	}
 	if desc == "" {
 		return fmt.Sprintf("Custom freeform tool %q. Pass the raw payload verbatim in the `input` string argument.", name)
+	}
+	if !strings.Contains(desc, "`input`") {
+		return desc + "\n\nPass the raw tool payload verbatim in the `input` string argument."
 	}
 	return desc
 }
