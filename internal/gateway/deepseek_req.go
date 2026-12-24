@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"sort"
 	"strings"
 
 	"github.com/lieyan/responses2chat/internal/toolbridge"
@@ -72,6 +73,16 @@ type dsTransformedRequest struct {
 	hasToolSearch           bool
 	hasStrictTools          bool
 	hasImages               bool
+
+	// Diagnostic metadata (schema-only, no user prompts or secrets).
+	rawToolCount   int
+	rawToolSummary string
+	sentToolCount  int
+	sentToolSum    string
+	rawToolChoice  string
+	sentToolChoice string
+	rawTopKeys     string
+	prevRespStatus string
 }
 
 var dsUnsupportedTopLevelFields = []string{
@@ -122,13 +133,26 @@ func transformDeepSeekResponsesRequest(
 	}
 
 	var prevSnap *toolbridge.SessionSnapshot
-	if origPrevID != "" && cfg.SessionStore != nil {
-		if snap, found := cfg.SessionStore.GetSession(origPrevID); found {
-			prevSnap = snap
-		} else if logger != nil {
-			logger.Printf("deepseek_responses: previous_response_id %s not found in session cache", logField(origPrevID))
+	prevRespStatus := "none"
+	if origPrevID != "" {
+		if cfg.SessionStore != nil {
+			if snap, found := cfg.SessionStore.GetSession(origPrevID); found {
+				prevSnap = snap
+				prevRespStatus = "hit"
+			} else {
+				prevRespStatus = "miss"
+				if logger != nil {
+					logger.Printf("deepseek_responses: previous_response_id %s not found in session cache", logField(origPrevID))
+				}
+			}
+		} else {
+			prevRespStatus = "no_store"
 		}
 	}
+
+	rawToolCount, rawToolSummary := dsSummarizeTools(rawReq["tools"])
+	rawToolChoice := dsSummarizeToolChoice(rawReq["tool_choice"])
+	rawTopKeys := dsSummarizeTopKeys(rawReq)
 
 	meta := toolbridge.NewToolMeta()
 	allowedToolNames := make(map[string]bool)
@@ -183,6 +207,9 @@ func transformDeepSeekResponsesRequest(
 		delete(req, f)
 	}
 
+	sentToolCount, sentToolSum := dsSummarizeTools(req["tools"])
+	sentToolChoice := dsSummarizeToolChoice(req["tool_choice"])
+
 	return &dsTransformedRequest{
 		payload:                 req,
 		originalModel:           origModel,
@@ -203,6 +230,14 @@ func transformDeepSeekResponsesRequest(
 		hasToolSearch:           toolStats.hasToolSearch,
 		hasStrictTools:          toolStats.hasStrictTools,
 		hasImages:               hasImages,
+		rawToolCount:            rawToolCount,
+		rawToolSummary:          rawToolSummary,
+		sentToolCount:           sentToolCount,
+		sentToolSum:             sentToolSum,
+		rawToolChoice:           rawToolChoice,
+		sentToolChoice:          sentToolChoice,
+		rawTopKeys:              rawTopKeys,
+		prevRespStatus:          prevRespStatus,
 	}, nil
 }
 
@@ -391,14 +426,18 @@ func dsTransformToolSlice(
 		tType, _ := tool["type"].(string)
 		switch tType {
 		case "function":
-			origName, _ := tool["name"].(string)
+			flatTool := dsFlattenNestedTool(tool, "function")
+			origName, _ := flatTool["name"].(string)
 			if origName == "" {
+				if logger != nil {
+					logger.Printf("deepseek_responses: dropping unnamed function tool (keys=%s)", dsSummarizeTopKeys(tool))
+				}
 				continue
 			}
 			safeName := registerSafeName(origName)
-			toolForNorm := tool
+			toolForNorm := flatTool
 			if safeName != origName {
-				toolForNorm = dsCloneMap(tool)
+				toolForNorm = dsCloneMap(flatTool)
 				toolForNorm["name"] = safeName
 			}
 			fn, strict := dsNormalizeFunctionTool(toolForNorm, flags)
@@ -408,8 +447,12 @@ func dsTransformToolSlice(
 			addFunction(fn)
 
 		case "custom":
-			origName, _ := tool["name"].(string)
+			flatTool := dsFlattenNestedTool(tool, "custom")
+			origName, _ := flatTool["name"].(string)
 			if origName == "" {
+				if logger != nil {
+					logger.Printf("deepseek_responses: dropping unnamed custom tool (keys=%s)", dsSummarizeTopKeys(tool))
+				}
 				continue
 			}
 			if origName == "apply_patch" && !flags.wrapApplyPatch {
@@ -423,7 +466,7 @@ func dsTransformToolSlice(
 					"name": "apply_patch",
 				}
 				if !flags.stripCustomDesc {
-					if desc, _ := tool["description"].(string); desc != "" {
+					if desc, _ := flatTool["description"].(string); desc != "" {
 						ct["description"] = desc
 					}
 				}
@@ -433,7 +476,7 @@ func dsTransformToolSlice(
 				safeName := registerSafeName(origName)
 				delete(meta.NativeCustomTools, safeName)
 				meta.WrappedCustomTools[safeName] = true
-				addFunction(dsBuildWrappedCustomFunc(safeName, tool, flags))
+				addFunction(dsBuildWrappedCustomFunc(safeName, flatTool, flags))
 			}
 
 		case "apply_patch":
@@ -485,6 +528,11 @@ func dsTransformToolSlice(
 					continue
 				}
 				subType, _ := subTool["type"].(string)
+				if subType == "custom" {
+					subTool = dsFlattenNestedTool(subTool, "custom")
+				} else {
+					subTool = dsFlattenNestedTool(subTool, "function")
+				}
 				subName, _ := subTool["name"].(string)
 				if subName == "" {
 					continue
@@ -667,6 +715,15 @@ func dsTransformToolChoice(req map[string]any, meta *toolbridge.ToolMeta) bool {
 	switch tType {
 	case "function":
 		name, _ := tc["name"].(string)
+		if name == "" {
+			if fn, ok := tc["function"].(map[string]any); ok {
+				if nestedName, _ := fn["name"].(string); nestedName != "" {
+					name = nestedName
+					tc["name"] = name
+					delete(tc, "function")
+				}
+			}
+		}
 		ns, _ := tc["namespace"].(string)
 		if ns != "" && name != "" {
 			if flat, ok := meta.FlatByNamespaceKey[toolbridge.NSKey(ns, name)]; ok {
@@ -680,6 +737,15 @@ func dsTransformToolChoice(req map[string]any, meta *toolbridge.ToolMeta) bool {
 		}
 	case "custom":
 		name, _ := tc["name"].(string)
+		if name == "" {
+			if cm, ok := tc["custom"].(map[string]any); ok {
+				if nestedName, _ := cm["name"].(string); nestedName != "" {
+					name = nestedName
+					tc["name"] = name
+					delete(tc, "custom")
+				}
+			}
+		}
 		target := name
 		if safe, ok := meta.SanitizedByOrig[name]; ok && safe != "" {
 			target = safe
@@ -1429,4 +1495,159 @@ func dsCloneMap(m map[string]any) map[string]any {
 		return nil
 	}
 	return cp
+}
+
+// dsFlattenNestedTool unwraps Chat-Completions-style nested tool payloads
+// (`{"type":"function","function":{"name":...}}` or `{"type":"custom","custom":{"name":...}}`)
+// into the flat Responses API tool shape when top-level "name" is absent.
+func dsFlattenNestedTool(tool map[string]any, nestedKey string) map[string]any {
+	if tool == nil {
+		return nil
+	}
+	if name, _ := tool["name"].(string); name != "" {
+		return tool
+	}
+	nested, ok := tool[nestedKey].(map[string]any)
+	if !ok || len(nested) == 0 {
+		return tool
+	}
+	flat := dsCloneMap(tool)
+	for _, k := range []string{"name", "description", "parameters", "strict", "format", "defer_loading"} {
+		if _, exists := flat[k]; !exists {
+			if v, ok := nested[k]; ok {
+				flat[k] = v
+			}
+		}
+	}
+	delete(flat, nestedKey)
+	return flat
+}
+
+func dsSummarizeTools(raw any) (int, string) {
+	arr, ok := raw.([]any)
+	if !ok || len(arr) == 0 {
+		return 0, "[]"
+	}
+	const maxListed = 16
+	parts := make([]string, 0, min(len(arr), maxListed))
+	for i, el := range arr {
+		if i >= maxListed {
+			parts = append(parts, fmt.Sprintf("+%d_more", len(arr)-maxListed))
+			break
+		}
+		m, ok := el.(map[string]any)
+		if !ok || m == nil {
+			parts = append(parts, "non_object")
+			continue
+		}
+		tType, _ := m["type"].(string)
+		name, _ := m["name"].(string)
+		nestedTag := ""
+		if name == "" {
+			if fn, ok := m["function"].(map[string]any); ok {
+				if n, _ := fn["name"].(string); n != "" {
+					name = n
+					nestedTag = "nested_"
+				}
+			} else if cm, ok := m["custom"].(map[string]any); ok {
+				if n, _ := cm["name"].(string); n != "" {
+					name = n
+					nestedTag = "nested_"
+				}
+			}
+		}
+		if tType == "namespace" {
+			subCount := 0
+			if subs, ok := m["tools"].([]any); ok {
+				subCount = len(subs)
+			}
+			parts = append(parts, fmt.Sprintf("namespace:%s(%d)", name, subCount))
+		} else if name != "" {
+			parts = append(parts, fmt.Sprintf("%s%s:%s", nestedTag, tType, name))
+		} else {
+			parts = append(parts, tType)
+		}
+	}
+	return len(arr), "[" + strings.Join(parts, ",") + "]"
+}
+
+func dsSummarizeToolChoice(raw any) string {
+	if raw == nil {
+		return "unset"
+	}
+	switch v := raw.(type) {
+	case string:
+		return v
+	case map[string]any:
+		t, _ := v["type"].(string)
+		name, _ := v["name"].(string)
+		if name == "" {
+			if fn, ok := v["function"].(map[string]any); ok {
+				name, _ = fn["name"].(string)
+			} else if cm, ok := v["custom"].(map[string]any); ok {
+				name, _ = cm["name"].(string)
+			}
+		}
+		if mode, _ := v["mode"].(string); mode != "" {
+			return fmt.Sprintf("%s(%s)", t, mode)
+		}
+		if name != "" {
+			return fmt.Sprintf("%s:%s", t, name)
+		}
+		return t
+	default:
+		return "other"
+	}
+}
+
+func dsSummarizeTopKeys(m map[string]any) string {
+	if len(m) == 0 {
+		return "[]"
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if len(keys) > 20 {
+		keys = append(keys[:20], fmt.Sprintf("+%d_more", len(keys)-20))
+	}
+	return "[" + strings.Join(keys, ",") + "]"
+}
+
+func dsSummarizeAllowedTools(allowed map[string]bool) string {
+	if len(allowed) == 0 {
+		return "[]"
+	}
+	names := make([]string, 0, len(allowed))
+	for name, ok := range allowed {
+		if ok {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	if len(names) > 16 {
+		names = append(names[:16], fmt.Sprintf("+%d_more", len(names)-16))
+	}
+	return "[" + strings.Join(names, ",") + "]"
+}
+
+func dsSummarizeOutputItems(items []map[string]any) string {
+	if len(items) == 0 {
+		return "[]"
+	}
+	parts := make([]string, 0, len(items))
+	for _, it := range items {
+		if it == nil {
+			continue
+		}
+		t, _ := it["type"].(string)
+		name, _ := it["name"].(string)
+		if name != "" {
+			parts = append(parts, t+":"+name)
+		} else {
+			parts = append(parts, t)
+		}
+	}
+	return "[" + strings.Join(parts, ",") + "]"
 }

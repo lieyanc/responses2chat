@@ -167,7 +167,7 @@ func buildGatewayHandler(cfg config.Config, logger *log.Logger) (*gateway.Handle
 	}
 
 	var parts []string
-	parts = append(parts, fmt.Sprintf("responses2chat listening on %s", cfg.ListenAddr))
+	parts = append(parts, fmt.Sprintf("responses2chat %s (%s) listening on %s", version.Version, version.Commit, cfg.ListenAddr))
 	parts = append(parts, "mode="+mode)
 	switch mode {
 	case config.ModeDual:

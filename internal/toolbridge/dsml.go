@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -17,6 +18,15 @@ const (
 	maxDSMLCaptureBytes = 16 << 20
 )
 
+func isDSMLPipe(r rune) bool {
+	switch r {
+	case '|', '｜', '│', '┃', '∣', '❘', 'ǀ', '‖', '¦', '￨', '︱', '⼁':
+		return true
+	default:
+		return false
+	}
+}
+
 // DSMLCall represents a single tool invocation recovered from leaked DeepSeek
 // DSML markup (e.g. `<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name="exec">...`).
 type DSMLCall struct {
@@ -26,17 +36,19 @@ type DSMLCall struct {
 }
 
 var (
-	// Matches any DSML opening or closing tag with 1+ ASCII or fullwidth pipes
-	// (allowing spaces between pipes, around DSML, and before the tag name).
-	reDSMLTag = regexp.MustCompile(`<\s*(/?)\s*(?:[|｜]\s*)+DSML(?:\s*[|｜])+\s*([a-zA-Z_][a-zA-Z0-9_]*)([^>]*?)(/?)\s*>`)
+	// Matches any DSML opening or closing tag with 1+ ASCII, fullwidth, or
+	// Unicode vertical-bar pipes (allowing spaces between pipes, around DSML,
+	// and before the tag name).
+	reDSMLTag = regexp.MustCompile(`<\s*(/?)\s*(?:[|｜│┃∣❘ǀ‖¦￨︱⼁]\s*)+DSML(?:\s*[|｜│┃∣❘ǀ‖¦￨︱⼁])+\s*([a-zA-Z_][a-zA-Z0-9_]*)([^>]*?)(/?)\s*>`)
 
 	// Matches key="value" or key='value' attributes inside DSML tags.
 	reDSMLAttr = regexp.MustCompile(`([a-zA-Z_][a-zA-Z0-9_-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')`)
 )
 
 // ResolveAllowedToolName checks whether rawName refers to a declared tool in
-// allowed (including namespace separators like `ns::tool` or `ns.tool` mapped
-// through ToolMeta). Returns ("", false) when allowed is empty.
+// allowed (including namespace separators like `ns::tool` or `ns.tool`, or a
+// unique bare sub-tool name mapped through ToolMeta). Returns ("", false) when
+// allowed is empty.
 func ResolveAllowedToolName(rawName string, allowed map[string]bool, meta *ToolMeta) (string, bool) {
 	name := strings.TrimSpace(rawName)
 	if name == "" || len(allowed) == 0 {
@@ -55,6 +67,18 @@ func ResolveAllowedToolName(rawName string, allowed map[string]bool, meta *ToolM
 					return flat, true
 				}
 			}
+		}
+		// Fallback: unique bare sub-tool name declared inside a namespace.
+		var uniqueFlat string
+		matches := 0
+		for flat, target := range meta.NamespaceByFlat {
+			if target.Name == name && allowed[flat] {
+				uniqueFlat = flat
+				matches++
+			}
+		}
+		if matches == 1 {
+			return uniqueFlat, true
 		}
 	}
 	return "", false
@@ -140,7 +164,7 @@ func parseDSMLBlock(block string, allowed map[string]bool, meta *ToolMeta) ([]DS
 		isSelfClose := block[loc[8]:loc[9]] == "/"
 
 		switch tagName {
-		case "calls", "tool_calls", "function_calls":
+		case "calls", "tool_calls", "function_calls", "call", "tool_call", "function_call":
 			// Outer wrapper tags; nothing to do unless inside an unclosed invoke/param.
 			continue
 
@@ -650,7 +674,7 @@ func matchDSMLTagPrefix(candidate string, allowCloseWrapper bool) (dsmlPrefixRes
 			return dsmlPrefixPartial, ""
 		}
 		r, sz := utf8.DecodeRuneInString(candidate[i:])
-		if r == '|' || r == fullwidthPipe {
+		if isDSMLPipe(r) {
 			leftPipes++
 			i += sz
 			if leftPipes > 8 {
@@ -702,7 +726,7 @@ func matchDSMLTagPrefix(candidate string, allowCloseWrapper bool) (dsmlPrefixRes
 			return dsmlPrefixPartial, ""
 		}
 		r, sz := utf8.DecodeRuneInString(candidate[i:])
-		if r == '|' || r == fullwidthPipe {
+		if isDSMLPipe(r) {
 			rightPipes++
 			i += sz
 			if rightPipes > 8 {
@@ -719,21 +743,30 @@ func matchDSMLTagPrefix(candidate string, allowCloseWrapper bool) (dsmlPrefixRes
 		return dsmlPrefixPartial, ""
 	}
 
-	// Tag name: calls | tool_calls | function_calls | invoke (only wrapper names if isClose)
+	// Tag name: calls | tool_calls | function_calls | call | tool_call | function_call | invoke
+	// Check longer names first so "calls" / "tool_calls" / "function_calls" are not prematurely
+	// rejected against their singular prefixes when streaming incrementally.
 	tagRem := candidate[i:]
 	lowerRem := strings.ToLower(tagRem)
 
-	wrapperNames := []string{"calls", "tool_calls", "function_calls"}
+	wrapperNames := []string{"function_calls", "function_call", "tool_calls", "tool_call", "calls", "call"}
+	matchedPartialWrapper := false
 	for _, wn := range wrapperNames {
 		if len(lowerRem) < len(wn) {
 			if strings.HasPrefix(wn, lowerRem) {
-				return dsmlPrefixPartial, ""
+				matchedPartialWrapper = true
 			}
 			continue
 		}
 		if strings.HasPrefix(lowerRem, wn) {
 			after := tagRem[len(wn):]
-			trimmedAfter := strings.TrimLeft(after, " \t")
+			// If lowerRem is a strict prefix of a longer wrapper (e.g. "call" vs "calls"),
+			// wait for the next character to decide unless '>' or whitespace already arrived.
+			if after == "" {
+				matchedPartialWrapper = true
+				continue
+			}
+			trimmedAfter := strings.TrimLeft(after, " \t\r\n")
 			if trimmedAfter == "" {
 				if len(after) > 4 {
 					return dsmlPrefixNoMatch, ""
@@ -746,8 +779,10 @@ func matchDSMLTagPrefix(candidate string, allowCloseWrapper bool) (dsmlPrefixRes
 				}
 				return dsmlPrefixConfirmedWrapper, wn
 			}
-			return dsmlPrefixNoMatch, ""
 		}
+	}
+	if matchedPartialWrapper {
+		return dsmlPrefixPartial, ""
 	}
 
 	if !isClose {
@@ -775,7 +810,101 @@ func matchDSMLTagPrefix(candidate string, allowCloseWrapper bool) (dsmlPrefixRes
 	return dsmlPrefixNoMatch, ""
 }
 
-var reTrailingDSMLClose = regexp.MustCompile(`(?:\s*<\s*/\s*(?:[|｜]\s*)+DSML(?:\s*[|｜])+\s*(?:parameter|invoke|calls|tool_calls|function_calls)\s*>)+\s*$`)
+var reTrailingDSMLClose = regexp.MustCompile(`(?:\s*<\s*/\s*(?:[|｜│┃∣❘ǀ‖¦￨︱⼁]\s*)+DSML(?:\s*[|｜│┃∣❘ǀ‖¦￨︱⼁])+\s*(?:parameter|invoke|calls|tool_calls|function_calls|call|tool_call|function_call)\s*>)+\s*$`)
+
+// DSMLDiagnostic summarizes why DSML-containing text did or did not parse into
+// recovered tool calls. All fields are safe for server logs (no parameter body
+// or user payload is included).
+type DSMLDiagnostic struct {
+	Reason        string
+	TagsMatched   int
+	InvokeNames   []string
+	UnallowedName string
+	TagSample     string // ASCII-escaped opening DSML tag snippet (bounded)
+}
+
+// DiagnoseDSML inspects raw text containing "DSML" to explain why recovery
+// failed or succeeded, without exposing parameter bodies.
+func DiagnoseDSML(text string, allowed map[string]bool, meta *ToolMeta) DSMLDiagnostic {
+	if !strings.Contains(text, "DSML") {
+		return DSMLDiagnostic{Reason: "no_dsml"}
+	}
+	diag := DSMLDiagnostic{
+		TagSample: extractDSMLTagSample(text),
+	}
+	matches := reDSMLTag.FindAllStringSubmatchIndex(text, -1)
+	diag.TagsMatched = len(matches)
+	if len(matches) == 0 {
+		diag.Reason = "no_tags_matched"
+		return diag
+	}
+	seenInv := make(map[string]bool)
+	for _, loc := range matches {
+		isClose := text[loc[2]:loc[3]] == "/"
+		tagName := strings.ToLower(text[loc[4]:loc[5]])
+		if !isClose && tagName == "invoke" {
+			attrs := parseDSMLAttrs(text[loc[6]:loc[7]])
+			if name := strings.TrimSpace(attrs["name"]); name != "" && !seenInv[name] {
+				seenInv[name] = true
+				diag.InvokeNames = append(diag.InvokeNames, name)
+			}
+		}
+	}
+	if len(allowed) == 0 {
+		diag.Reason = "empty_allowed_tools"
+		return diag
+	}
+	for _, inv := range diag.InvokeNames {
+		if _, ok := ResolveAllowedToolName(inv, allowed, meta); !ok {
+			diag.Reason = "unallowed_tool"
+			diag.UnallowedName = inv
+			return diag
+		}
+	}
+	if _, calls := ExtractDSML(text, allowed, meta); len(calls) > 0 {
+		diag.Reason = "extractable"
+		return diag
+	}
+	if len(diag.InvokeNames) == 0 {
+		diag.Reason = "no_invoke_tags"
+		return diag
+	}
+	diag.Reason = "malformed_or_unclosed_block"
+	return diag
+}
+
+func extractDSMLTagSample(text string) string {
+	idx := strings.Index(text, "DSML")
+	if idx < 0 {
+		return ""
+	}
+	start := idx
+	for back := 0; start > 0 && back < 24; back++ {
+		start--
+		if text[start] == '<' {
+			break
+		}
+	}
+	end := idx + 4
+	for fwd := 0; end < len(text) && fwd < 64; fwd++ {
+		if text[end] == '>' {
+			end++
+			break
+		}
+		if text[end] == '\n' || text[end] == '\r' {
+			break
+		}
+		end++
+	}
+	// Ensure we don't slice mid-rune.
+	for start > 0 && !utf8.RuneStart(text[start]) {
+		start--
+	}
+	for end < len(text) && !utf8.RuneStart(text[end]) {
+		end++
+	}
+	return strconv.QuoteToASCII(text[start:end])
+}
 
 // SanitizeLeakedDSMLTail strips stray trailing DSML closing tags that an
 // upstream parser occasionally leaves glued to the end of a tool argument or

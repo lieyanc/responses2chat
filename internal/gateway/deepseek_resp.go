@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
 
 	"github.com/lieyan/responses2chat/internal/toolbridge"
 )
+
+const maxDSMLDiagTextBytes = 256 << 10
 
 func dsShouldRecoverDSML(tr *dsTransformedRequest) bool {
 	return tr != nil && !tr.toolChoiceNone && len(tr.allowedToolNames) > 0
@@ -110,6 +113,9 @@ func dsRecoverOutputList(rawOutputs []map[string]any, tr *dsTransformedRequest) 
 		}
 		recoveredAny = true
 		if hasRemainingContent {
+			if cp["phase"] == "final_answer" {
+				cp["phase"] = "commentary"
+			}
 			out = append(out, cp)
 		}
 		for _, call := range msgCalls {
@@ -127,6 +133,7 @@ func transformDeepSeekNonStreamResponse(
 	rawBody []byte,
 	tr *dsTransformedRequest,
 	cfg DeepSeekConfig,
+	logger *log.Logger,
 ) ([]byte, error) {
 	respObj, err := decodeJSONObject(bytes.NewReader(rawBody))
 	if err != nil {
@@ -135,6 +142,15 @@ func transformDeepSeekNonStreamResponse(
 
 	rawRespID, _ := respObj["id"].(string)
 	rawOutputs := dsExtractOutputMaps(respObj["output"])
+	var upstreamText strings.Builder
+	for _, it := range rawOutputs {
+		if it != nil && it["type"] == "message" {
+			t := dsExtractMessageOutputText(it)
+			if t != "" && upstreamText.Len() < maxDSMLDiagTextBytes {
+				upstreamText.WriteString(t)
+			}
+		}
+	}
 	cleanRawOutputs, recovered := dsRecoverOutputList(rawOutputs, tr)
 	if recovered {
 		respObj["output"] = dsAnySliceFromMaps(cleanRawOutputs)
@@ -143,11 +159,74 @@ func transformDeepSeekNonStreamResponse(
 
 	dsRewriteResponseObject(respObj, tr, cfg)
 
+	if logger != nil {
+		emittedOutputs := dsExtractOutputMaps(respObj["output"])
+		dsmlSeen := strings.Contains(upstreamText.String(), "DSML")
+		recoveredNames := dsRecoveredCallNamesFromDiff(rawOutputs, cleanRawOutputs)
+		logger.Printf("deepseek_responses_done: stream=false upstream_items=%s emitted_items=%s dsml_seen=%t dsml_recovered=%d",
+			dsSummarizeOutputItems(rawOutputs), dsSummarizeOutputItems(emittedOutputs), dsmlSeen, len(recoveredNames))
+		if dsmlSeen {
+			dsLogDSMLDiagnostic(logger, "deepseek_responses_dsml", dsShouldRecoverDSML(tr), tr, upstreamText.String(), recoveredNames)
+		}
+	}
+
 	out, err := marshalJSONNoEscape(respObj)
 	if err != nil {
 		return rawBody, err
 	}
 	return out, nil
+}
+
+func dsRecoveredCallNamesFromDiff(rawBefore, cleanAfter []map[string]any) []string {
+	beforeCalls := 0
+	for _, it := range rawBefore {
+		if it != nil && (it["type"] == "function_call" || it["type"] == "custom_tool_call") {
+			beforeCalls++
+		}
+	}
+	var names []string
+	afterCalls := 0
+	for _, it := range cleanAfter {
+		if it != nil && (it["type"] == "function_call" || it["type"] == "custom_tool_call") {
+			afterCalls++
+			if afterCalls > beforeCalls {
+				if name, _ := it["name"].(string); name != "" {
+					names = append(names, name)
+				}
+			}
+		}
+	}
+	return names
+}
+
+func dsLogDSMLDiagnostic(
+	logger *log.Logger,
+	prefix string,
+	recoverEnabled bool,
+	tr *dsTransformedRequest,
+	rawText string,
+	recoveredNames []string,
+) {
+	if logger == nil {
+		return
+	}
+	if len(recoveredNames) > 0 {
+		logger.Printf("%s: status=recovered count=%d tools=[%s]",
+			prefix, len(recoveredNames), strings.Join(recoveredNames, ","))
+		return
+	}
+	var allowed map[string]bool
+	var meta *toolbridge.ToolMeta
+	tcNone := false
+	if tr != nil {
+		allowed = tr.allowedToolNames
+		meta = tr.toolMeta
+		tcNone = tr.toolChoiceNone
+	}
+	diag := toolbridge.DiagnoseDSML(rawText, allowed, meta)
+	logger.Printf("%s: status=LEAKED recover_enabled=%t tc_none=%t allowed_count=%d allowed=%s reason=%s unallowed=%s tags=%d invokes=[%s] tag_ascii=%s",
+		prefix, recoverEnabled, tcNone, len(allowed), dsSummarizeAllowedTools(allowed),
+		diag.Reason, logField(diag.UnallowedName), diag.TagsMatched, strings.Join(diag.InvokeNames, ","), diag.TagSample)
 }
 
 type dsStreamEmitter struct {
@@ -179,6 +258,7 @@ type dsActiveStreamItem struct {
 
 type dsActiveStreamMessage struct {
 	itemID           string
+	synthesizedID    bool
 	upOutIdx         int
 	hasUpOutIdx      bool
 	downOutIdx       int
@@ -222,6 +302,7 @@ func streamRewriteDeepSeekResponses(
 	tr *dsTransformedRequest,
 	cfg DeepSeekConfig,
 	maxEventBytes int64,
+	logger *log.Logger,
 ) error {
 	flusher, _ := w.(http.Flusher)
 	emitter := &dsStreamEmitter{w: w, flusher: flusher}
@@ -327,10 +408,45 @@ func streamRewriteDeepSeekResponses(
 		}
 		if hasUpIdx {
 			if m, ok := activeMsgsByUpIdx[upIdx]; ok {
+				if itemID != "" && m.synthesizedID {
+					m.synthesizedID = false
+					delete(activeMsgsByID, m.itemID)
+					m.itemID = itemID
+					activeMsgsByID[itemID] = m
+					if !m.itemEmitted && m.addedPayload != nil {
+						if it, ok := m.addedPayload["item"].(map[string]any); ok {
+							it["id"] = itemID
+						}
+					}
+				}
 				return m
 			}
 		}
 		return nil
+	}
+	lazyMsgInits := 0
+	ensureActiveMsg := func(itemID string, upIdx int, hasUpIdx bool) *dsActiveStreamMessage {
+		if m := lookupMsg(itemID, upIdx, hasUpIdx); m != nil {
+			return m
+		}
+		if !recoverDSML {
+			return nil
+		}
+		synth := false
+		if itemID == "" {
+			itemID = newID("msg")
+			synth = true
+		}
+		m := &dsActiveStreamMessage{
+			itemID:        itemID,
+			synthesizedID: synth,
+			upOutIdx:      upIdx,
+			hasUpOutIdx:   hasUpIdx,
+			filter:        toolbridge.NewDSMLStreamFilter(tr.allowedToolNames, tr.toolMeta),
+		}
+		registerMsg(m)
+		lazyMsgInits++
+		return m
 	}
 	removeMsg := func(m *dsActiveStreamMessage) {
 		if m == nil {
@@ -429,7 +545,9 @@ func streamRewriteDeepSeekResponses(
 		}
 		tail, calls := m.filter.Finish()
 		m.finished = true
-		m.recoveredCalls = calls
+		if len(calls) > 0 {
+			m.recoveredCalls = append(m.recoveredCalls, calls...)
+		}
 		if tail != "" {
 			if err := ensureMsgTextPartAdded(m); err != nil {
 				return err
@@ -454,9 +572,23 @@ func streamRewriteDeepSeekResponses(
 
 	var rawCompletedOutputs []map[string]any
 	var finalRewrittenOutputs []map[string]any
+	var upstreamDoneItems []map[string]any
+	var upstreamTextDiag strings.Builder
+	var recoveredDSMLNames []string
 	var capturedRespID string
 	savedSession := false
 	sawRecoveredDSML := false
+
+	recordUpstreamText := func(s string) {
+		if s == "" || upstreamTextDiag.Len() >= maxDSMLDiagTextBytes {
+			return
+		}
+		rem := maxDSMLDiagTextBytes - upstreamTextDiag.Len()
+		if len(s) > rem {
+			s = s[:rem]
+		}
+		upstreamTextDiag.WriteString(s)
+	}
 
 	for {
 		ev, err := reader.Next()
@@ -522,6 +654,7 @@ func streamRewriteDeepSeekResponses(
 					}
 					cleanOut, recovered := dsRecoverOutputList(rawOut, tr)
 					if recovered {
+						recoveredDSMLNames = append(recoveredDSMLNames, dsRecoveredCallNamesFromDiff(rawOut, cleanOut)...)
 						respObj["output"] = dsAnySliceFromMaps(cleanOut)
 						rawOut = cleanOut
 					}
@@ -541,16 +674,19 @@ func streamRewriteDeepSeekResponses(
 
 				if iType == "message" && recoverDSML {
 					itemID, _ := item["id"].(string)
+					synth := false
 					if itemID == "" {
 						itemID = newID("msg")
 						item["id"] = itemID
+						synth = true
 					}
 					m := &dsActiveStreamMessage{
-						itemID:       itemID,
-						upOutIdx:     upIdx,
-						hasUpOutIdx:  hasUpIdx,
-						addedPayload: payload,
-						filter:       toolbridge.NewDSMLStreamFilter(tr.allowedToolNames, tr.toolMeta),
+						itemID:        itemID,
+						synthesizedID: synth,
+						upOutIdx:      upIdx,
+						hasUpOutIdx:   hasUpIdx,
+						addedPayload:  payload,
+						filter:        toolbridge.NewDSMLStreamFilter(tr.allowedToolNames, tr.toolMeta),
 					}
 					registerMsg(m)
 					// Defer emitting message added until confirmed non-DSML text arrives.
@@ -660,13 +796,52 @@ func streamRewriteDeepSeekResponses(
 		case "response.content_part.added":
 			itemID, _ := payload["item_id"].(string)
 			upIdx, hasUpIdx := dsIntVal(payload["output_index"])
+			part, _ := payload["part"].(map[string]any)
+			pt, _ := part["type"].(string)
 			if m := lookupMsg(itemID, upIdx, hasUpIdx); m != nil {
-				part, _ := payload["part"].(map[string]any)
-				pt, _ := part["type"].(string)
-				if (pt == "" || pt == "output_text") && !m.partEmitted {
-					m.partAddedPayload = payload
-					m.textContentIdx = payload["content_index"]
-					continue
+				if pt == "" || pt == "output_text" || pt == "text" {
+					if m.finished {
+						// New text content part in the same message item.
+						m.finished = false
+						m.textDoneEmitted = false
+						m.partDoneEmitted = false
+						m.partEmitted = false
+						m.sawAnyDelta = false
+						m.emittedText.Reset()
+						m.filter = toolbridge.NewDSMLStreamFilter(tr.allowedToolNames, tr.toolMeta)
+					}
+					if !m.partEmitted {
+						initText, _ := part["text"].(string)
+						if initText != "" {
+							recordUpstreamText(initText)
+							part["text"] = ""
+						}
+						m.partAddedPayload = payload
+						m.textContentIdx = payload["content_index"]
+						if initText != "" {
+							m.sawAnyDelta = true
+							if safe := m.filter.Feed(initText); safe != "" {
+								if err := ensureMsgTextPartAdded(m); err != nil {
+									return err
+								}
+								m.emittedText.WriteString(safe)
+								ci := m.textContentIdx
+								if ci == nil {
+									ci = 0
+								}
+								if err := emitter.emit("response.output_text.delta", map[string]any{
+									"type":          "response.output_text.delta",
+									"item_id":       m.itemID,
+									"output_index":  m.downOutIdx,
+									"content_index": ci,
+									"delta":         safe,
+								}); err != nil {
+									return err
+								}
+							}
+						}
+						continue
+					}
 				}
 				if err := ensureMsgAdded(m); err != nil {
 					return err
@@ -685,9 +860,16 @@ func streamRewriteDeepSeekResponses(
 		case "response.output_text.delta":
 			itemID, _ := payload["item_id"].(string)
 			upIdx, hasUpIdx := dsIntVal(payload["output_index"])
-			if m := lookupMsg(itemID, upIdx, hasUpIdx); m != nil {
+			delta, _ := payload["delta"].(string)
+			recordUpstreamText(delta)
+			if m := ensureActiveMsg(itemID, upIdx, hasUpIdx); m != nil {
+				if m.finished {
+					m.finished = false
+					m.textDoneEmitted = false
+					m.partDoneEmitted = false
+					m.filter = toolbridge.NewDSMLStreamFilter(tr.allowedToolNames, tr.toolMeta)
+				}
 				m.sawAnyDelta = true
-				delta, _ := payload["delta"].(string)
 				if safe := m.filter.Feed(delta); safe != "" {
 					if err := ensureMsgTextPartAdded(m); err != nil {
 						return err
@@ -727,8 +909,11 @@ func streamRewriteDeepSeekResponses(
 		case "response.output_text.done":
 			itemID, _ := payload["item_id"].(string)
 			upIdx, hasUpIdx := dsIntVal(payload["output_index"])
+			fallbackText, _ := payload["text"].(string)
+			if fallbackText != "" && (upstreamTextDiag.Len() == 0 || (strings.Contains(fallbackText, "DSML") && !strings.Contains(upstreamTextDiag.String(), "DSML"))) {
+				recordUpstreamText(fallbackText)
+			}
 			if m := lookupMsg(itemID, upIdx, hasUpIdx); m != nil {
-				fallbackText, _ := payload["text"].(string)
 				if err := finalizeMsgFilter(m, fallbackText); err != nil {
 					return err
 				}
@@ -756,7 +941,7 @@ func streamRewriteDeepSeekResponses(
 			if m := lookupMsg(itemID, upIdx, hasUpIdx); m != nil {
 				part, _ := payload["part"].(map[string]any)
 				pt, _ := part["type"].(string)
-				if pt == "" || pt == "output_text" {
+				if pt == "" || pt == "output_text" || pt == "text" {
 					fallbackText, _ := part["text"].(string)
 					if err := finalizeMsgFilter(m, fallbackText); err != nil {
 						return err
@@ -917,6 +1102,12 @@ func streamRewriteDeepSeekResponses(
 			if item, ok := payload["item"].(map[string]any); ok && item != nil {
 				iType, _ := item["type"].(string)
 				itemID, _ := item["id"].(string)
+				upstreamDoneItems = append(upstreamDoneItems, dsCloneMap(item))
+				if iType == "message" {
+					if msgText := dsExtractMessageOutputText(item); msgText != "" && (upstreamTextDiag.Len() == 0 || (strings.Contains(msgText, "DSML") && !strings.Contains(upstreamTextDiag.String(), "DSML"))) {
+						recordUpstreamText(msgText)
+					}
+				}
 
 				if iType == "message" && recoverDSML {
 					m := lookupMsg(itemID, upIdx, hasUpIdx)
@@ -940,6 +1131,9 @@ func streamRewriteDeepSeekResponses(
 					if len(m.recoveredCalls) > 0 {
 						sawRecoveredDSML = true
 						dsSetMessageOutputText(item, m.emittedText.String())
+						if item["phase"] == "final_answer" {
+							item["phase"] = "commentary"
+						}
 					}
 
 					shouldEmitMsg := m.itemEmitted || len(m.recoveredCalls) == 0 || dsMessageHasNonTextParts(item)
@@ -993,6 +1187,7 @@ func streamRewriteDeepSeekResponses(
 					}
 
 					for _, call := range m.recoveredCalls {
+						recoveredDSMLNames = append(recoveredDSMLNames, call.Name)
 						rawCall := dsRecoveredRawItem(call, tr.toolMeta)
 						rawCompletedOutputs = append(rawCompletedOutputs, rawCall)
 						rewrittenCall := dsRewriteOutputItem(rawCall, tr, cfg)
@@ -1150,6 +1345,15 @@ func streamRewriteDeepSeekResponses(
 
 	if !savedSession && capturedRespID != "" && len(rawCompletedOutputs) > 0 {
 		dsSaveTurnToStore(cfg.SessionStore, capturedRespID, tr, rawCompletedOutputs)
+	}
+	if logger != nil {
+		rawText := upstreamTextDiag.String()
+		dsmlSeen := strings.Contains(rawText, "DSML")
+		logger.Printf("deepseek_responses_done: stream=true upstream_items=%s emitted_items=%s dsml_seen=%t dsml_recovered=%d lazy_msg=%d",
+			dsSummarizeOutputItems(upstreamDoneItems), dsSummarizeOutputItems(finalRewrittenOutputs), dsmlSeen, len(recoveredDSMLNames), lazyMsgInits)
+		if dsmlSeen {
+			dsLogDSMLDiagnostic(logger, "deepseek_responses_dsml", recoverDSML, tr, rawText, recoveredDSMLNames)
+		}
 	}
 	return nil
 }

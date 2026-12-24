@@ -291,3 +291,29 @@ func TestWrappedCustomDescriptionAndFallbackExtraction(t *testing.T) {
 		t.Fatalf("SanitizeLeakedDSMLTail failed: got %q", got)
 	}
 }
+
+func TestExtractDSML_UnicodePipesNamespaceBareNameAndDiagnose(t *testing.T) {
+	meta := NewToolMeta()
+	meta.NamespaceByFlat["codex__exec"] = NamespaceTarget{Namespace: "codex", Name: "exec", IsCustom: true}
+	meta.FlatByNamespaceKey[NSKey("codex", "exec")] = "codex__exec"
+	meta.WrappedCustomTools["codex__exec"] = true
+	allowed := map[string]bool{"codex__exec": true}
+
+	// Box-drawing vertical bars (U+2502) + singular wrapper + bare sub-tool name "exec".
+	raw := "Checking.\n\n<││DSML││ call>\n<││DSML││ invoke name=\"exec\">\n<││DSML││ parameter name=\"input\" string=\"true\">1+1</││DSML││ parameter>\n</││DSML││ invoke>\n</││DSML││ call>"
+	clean, calls := ExtractDSML(raw, allowed, meta)
+	if clean != "Checking." || len(calls) != 1 || calls[0].Name != "codex__exec" {
+		t.Fatalf("unicode pipe + bare namespace match failed: clean=%q calls=%+v", clean, calls)
+	}
+
+	// DiagnoseDSML explains empty_allowed_tools and unallowed_tool without leaking param body.
+	rawLeak := "Checking.\n<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name=\"exec\"><｜｜DSML｜｜ parameter name=\"input\" string=\"true\">SECRET_PAYLOAD</｜｜DSML｜｜ parameter></｜｜DSML｜｜ invoke></｜｜DSML｜｜ calls>"
+	d1 := DiagnoseDSML(rawLeak, nil, nil)
+	if d1.Reason != "empty_allowed_tools" || len(d1.InvokeNames) != 1 || d1.InvokeNames[0] != "exec" || strings.Contains(d1.TagSample, "SECRET_PAYLOAD") {
+		t.Fatalf("unexpected diagnostic for empty allowed: %+v", d1)
+	}
+	d2 := DiagnoseDSML(rawLeak, map[string]bool{"other": true}, nil)
+	if d2.Reason != "unallowed_tool" || d2.UnallowedName != "exec" {
+		t.Fatalf("unexpected diagnostic for unallowed tool: %+v", d2)
+	}
+}

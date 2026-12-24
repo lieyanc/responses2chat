@@ -4,11 +4,26 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 
 	"github.com/lieyan/responses2chat/internal/toolbridge"
 )
+
+func dsLogEndpointDSML(logger *log.Logger, prefix string, recoverEnabled, toolChoiceNone bool, allowed map[string]bool, rawText string, recoveredNames []string) {
+	if logger == nil || !strings.Contains(rawText, "DSML") {
+		return
+	}
+	if len(recoveredNames) > 0 {
+		logger.Printf("%s: status=recovered count=%d tools=[%s]", prefix, len(recoveredNames), strings.Join(recoveredNames, ","))
+		return
+	}
+	diag := toolbridge.DiagnoseDSML(rawText, allowed, nil)
+	logger.Printf("%s: status=LEAKED recover_enabled=%t tc_none=%t allowed_count=%d allowed=%s reason=%s unallowed=%s tags=%d invokes=[%s] tag_ascii=%s",
+		prefix, recoverEnabled, toolChoiceNone, len(allowed), dsSummarizeAllowedTools(allowed),
+		diag.Reason, logField(diag.UnallowedName), diag.TagsMatched, strings.Join(diag.InvokeNames, ","), diag.TagSample)
+}
 
 func dsRewriteChatNonStreamResponse(
 	raw []byte,
@@ -16,6 +31,7 @@ func dsRewriteChatNonStreamResponse(
 	restoreModel bool,
 	allowedTools map[string]bool,
 	toolChoiceNone bool,
+	logger *log.Logger,
 ) []byte {
 	obj, err := decodeJSONObject(bytes.NewReader(raw))
 	if err != nil {
@@ -28,49 +44,58 @@ func dsRewriteChatNonStreamResponse(
 			changed = true
 		}
 	}
-	if !toolChoiceNone && len(allowedTools) > 0 {
-		if choices, ok := obj["choices"].([]any); ok && len(choices) > 0 {
-			for _, rawChoice := range choices {
-				choice, ok := rawChoice.(map[string]any)
-				if !ok || choice == nil {
-					continue
-				}
-				msg, ok := choice["message"].(map[string]any)
-				if !ok || msg == nil {
-					continue
-				}
-				content, ok := msg["content"].(string)
-				if !ok || content == "" {
-					continue
-				}
-				clean, calls := toolbridge.ExtractDSML(content, allowedTools, nil)
-				if len(calls) == 0 {
-					continue
-				}
-				changed = true
-				if clean == "" {
-					msg["content"] = nil
-				} else {
-					msg["content"] = clean
-				}
-				existing, _ := msg["tool_calls"].([]any)
-				for _, c := range calls {
-					existing = append(existing, map[string]any{
-						"id":   newID("call"),
-						"type": "function",
-						"function": map[string]any{
-							"name":      c.Name,
-							"arguments": c.Arguments,
-						},
-					})
-				}
-				msg["tool_calls"] = existing
-				if fr, _ := choice["finish_reason"].(string); fr == "" || fr == "stop" {
-					choice["finish_reason"] = "tool_calls"
-				}
+	recoverEnabled := !toolChoiceNone && len(allowedTools) > 0
+	var rawTextDiag strings.Builder
+	var recoveredNames []string
+	if choices, ok := obj["choices"].([]any); ok && len(choices) > 0 {
+		for _, rawChoice := range choices {
+			choice, ok := rawChoice.(map[string]any)
+			if !ok || choice == nil {
+				continue
+			}
+			msg, ok := choice["message"].(map[string]any)
+			if !ok || msg == nil {
+				continue
+			}
+			content, ok := msg["content"].(string)
+			if !ok || content == "" {
+				continue
+			}
+			if rawTextDiag.Len() < maxDSMLDiagTextBytes {
+				rawTextDiag.WriteString(content)
+			}
+			if !recoverEnabled {
+				continue
+			}
+			clean, calls := toolbridge.ExtractDSML(content, allowedTools, nil)
+			if len(calls) == 0 {
+				continue
+			}
+			changed = true
+			if clean == "" {
+				msg["content"] = nil
+			} else {
+				msg["content"] = clean
+			}
+			existing, _ := msg["tool_calls"].([]any)
+			for _, c := range calls {
+				recoveredNames = append(recoveredNames, c.Name)
+				existing = append(existing, map[string]any{
+					"id":   newID("call"),
+					"type": "function",
+					"function": map[string]any{
+						"name":      c.Name,
+						"arguments": c.Arguments,
+					},
+				})
+			}
+			msg["tool_calls"] = existing
+			if fr, _ := choice["finish_reason"].(string); fr == "" || fr == "stop" {
+				choice["finish_reason"] = "tool_calls"
 			}
 		}
 	}
+	dsLogEndpointDSML(logger, "deepseek_chat_dsml", recoverEnabled, toolChoiceNone, allowedTools, rawTextDiag.String(), recoveredNames)
 	if !changed {
 		return raw
 	}
@@ -89,6 +114,7 @@ func streamRewriteDeepSeekChat(
 	allowedTools map[string]bool,
 	toolChoiceNone bool,
 	maxEventBytes int64,
+	logger *log.Logger,
 ) error {
 	flusher, _ := w.(http.Flusher)
 	reader := newSSEFrameReader(upstreamBody, maxEventBytes)
@@ -100,6 +126,11 @@ func streamRewriteDeepSeekChat(
 	}
 	filterFinished := false
 	nextToolIdx := 0
+	var rawTextDiag strings.Builder
+	var recoveredNames []string
+	defer func() {
+		dsLogEndpointDSML(logger, "deepseek_chat_dsml", recoverDSML, toolChoiceNone, allowedTools, rawTextDiag.String(), recoveredNames)
+	}()
 
 	var lastID string
 	var lastCreated any
@@ -144,6 +175,7 @@ func streamRewriteDeepSeekChat(
 		if len(calls) > 0 {
 			tc := make([]any, 0, len(calls))
 			for _, c := range calls {
+				recoveredNames = append(recoveredNames, c.Name)
 				tc = append(tc, map[string]any{
 					"index": nextToolIdx,
 					"id":    newID("call"),
@@ -196,6 +228,19 @@ func streamRewriteDeepSeekChat(
 		}
 
 		if !recoverDSML {
+			if obj, jErr := decodeJSONObject(strings.NewReader(trimmed)); jErr == nil {
+				if choices, ok := obj["choices"].([]any); ok {
+					for _, rawChoice := range choices {
+						if choice, ok := rawChoice.(map[string]any); ok {
+							if delta, ok := choice["delta"].(map[string]any); ok {
+								if content, ok := delta["content"].(string); ok && content != "" && rawTextDiag.Len() < maxDSMLDiagTextBytes {
+									rawTextDiag.WriteString(content)
+								}
+							}
+						}
+					}
+				}
+			}
 			if restoreModel && origModel != "" {
 				ev.Data = string(dsRewriteTopLevelModel([]byte(trimmed), origModel))
 			}
@@ -249,6 +294,9 @@ func streamRewriteDeepSeekChat(
 						}
 					}
 					if content, ok := delta["content"].(string); ok && content != "" {
+						if rawTextDiag.Len() < maxDSMLDiagTextBytes {
+							rawTextDiag.WriteString(content)
+						}
 						safe := filter.Feed(content)
 						if safe == "" {
 							delete(delta, "content")
@@ -292,6 +340,7 @@ func dsRewriteMessagesNonStreamResponse(
 	restoreModel bool,
 	allowedTools map[string]bool,
 	toolChoiceNone bool,
+	logger *log.Logger,
 ) []byte {
 	obj, err := decodeJSONObject(bytes.NewReader(raw))
 	if err != nil {
@@ -304,45 +353,55 @@ func dsRewriteMessagesNonStreamResponse(
 			changed = true
 		}
 	}
-	if !toolChoiceNone && len(allowedTools) > 0 {
-		if rawContent, ok := obj["content"].([]any); ok && len(rawContent) > 0 {
-			outContent := make([]any, 0, len(rawContent))
-			recoveredAny := false
-			for _, el := range rawContent {
-				blk, ok := el.(map[string]any)
-				if !ok || blk == nil || blk["type"] != "text" {
-					outContent = append(outContent, el)
-					continue
-				}
-				text, _ := blk["text"].(string)
-				clean, calls := toolbridge.ExtractDSML(text, allowedTools, nil)
-				if len(calls) == 0 {
-					outContent = append(outContent, el)
-					continue
-				}
-				recoveredAny = true
-				changed = true
-				if clean != "" {
-					blk["text"] = clean
-					outContent = append(outContent, blk)
-				}
-				for _, c := range calls {
-					outContent = append(outContent, map[string]any{
-						"type":  "tool_use",
-						"id":    newID("toolu"),
-						"name":  c.Name,
-						"input": dsParseJSONObjOrEmpty(c.Arguments),
-					})
-				}
+	recoverEnabled := !toolChoiceNone && len(allowedTools) > 0
+	var rawTextDiag strings.Builder
+	var recoveredNames []string
+	if rawContent, ok := obj["content"].([]any); ok && len(rawContent) > 0 {
+		outContent := make([]any, 0, len(rawContent))
+		recoveredAny := false
+		for _, el := range rawContent {
+			blk, ok := el.(map[string]any)
+			if !ok || blk == nil || blk["type"] != "text" {
+				outContent = append(outContent, el)
+				continue
 			}
-			if recoveredAny {
-				obj["content"] = outContent
-				if sr, _ := obj["stop_reason"].(string); sr == "" || sr == "end_turn" {
-					obj["stop_reason"] = "tool_use"
-				}
+			text, _ := blk["text"].(string)
+			if text != "" && rawTextDiag.Len() < maxDSMLDiagTextBytes {
+				rawTextDiag.WriteString(text)
+			}
+			if !recoverEnabled {
+				outContent = append(outContent, el)
+				continue
+			}
+			clean, calls := toolbridge.ExtractDSML(text, allowedTools, nil)
+			if len(calls) == 0 {
+				outContent = append(outContent, el)
+				continue
+			}
+			recoveredAny = true
+			changed = true
+			if clean != "" {
+				blk["text"] = clean
+				outContent = append(outContent, blk)
+			}
+			for _, c := range calls {
+				recoveredNames = append(recoveredNames, c.Name)
+				outContent = append(outContent, map[string]any{
+					"type":  "tool_use",
+					"id":    newID("toolu"),
+					"name":  c.Name,
+					"input": dsParseJSONObjOrEmpty(c.Arguments),
+				})
+			}
+		}
+		if recoveredAny {
+			obj["content"] = outContent
+			if sr, _ := obj["stop_reason"].(string); sr == "" || sr == "end_turn" {
+				obj["stop_reason"] = "tool_use"
 			}
 		}
 	}
+	dsLogEndpointDSML(logger, "deepseek_messages_dsml", recoverEnabled, toolChoiceNone, allowedTools, rawTextDiag.String(), recoveredNames)
 	if !changed {
 		return raw
 	}
@@ -381,6 +440,7 @@ func streamRewriteDeepSeekMessages(
 	allowedTools map[string]bool,
 	toolChoiceNone bool,
 	maxEventBytes int64,
+	logger *log.Logger,
 ) error {
 	flusher, _ := w.(http.Flusher)
 	reader := newSSEFrameReader(upstreamBody, maxEventBytes)
@@ -390,6 +450,11 @@ func streamRewriteDeepSeekMessages(
 	upToDownIdx := make(map[int]int)
 	activeTextBlocks := make(map[int]*dsAnthropicTextBlock)
 	sawRecoveredDSML := false
+	var rawTextDiag strings.Builder
+	var recoveredNames []string
+	defer func() {
+		dsLogEndpointDSML(logger, "deepseek_messages_dsml", recoverDSML, toolChoiceNone, allowedTools, rawTextDiag.String(), recoveredNames)
+	}()
 
 	allocBlockIdx := func() int {
 		idx := nextBlockIdx
@@ -497,6 +562,11 @@ func streamRewriteDeepSeekMessages(
 
 		case "content_block_delta":
 			upIdx, hasUpIdx := dsIntVal(obj["index"])
+			if delta, ok := obj["delta"].(map[string]any); ok && delta["type"] == "text_delta" {
+				if text, _ := delta["text"].(string); text != "" && rawTextDiag.Len() < maxDSMLDiagTextBytes {
+					rawTextDiag.WriteString(text)
+				}
+			}
 			if recoverDSML && hasUpIdx {
 				if tb, ok := activeTextBlocks[upIdx]; ok {
 					if delta, ok := obj["delta"].(map[string]any); ok && delta["type"] == "text_delta" {
@@ -556,6 +626,7 @@ func streamRewriteDeepSeekMessages(
 					}
 					for _, c := range calls {
 						sawRecoveredDSML = true
+						recoveredNames = append(recoveredNames, c.Name)
 						tuIdx := allocBlockIdx()
 						if err := emitJSON("content_block_start", map[string]any{
 							"type":  "content_block_start",

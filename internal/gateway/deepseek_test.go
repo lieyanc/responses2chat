@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1746,5 +1747,110 @@ func TestDeepSeekMode_V4ProModelAwareAndProgressiveDowngrades(t *testing.T) {
 	finalTools := flashFinalReq["tools"].([]any)
 	if len(finalTools) != 1 || finalTools[0].(map[string]any)["name"] != "ping" {
 		t.Fatalf("expected conflicting web_search stripped on final retry, got %+v", finalTools)
+	}
+}
+
+func TestDeepSeekMode_NestedToolsUnwrapLazyStreamFilterAndDiagnostics(t *testing.T) {
+	const dsmlText = "我先查看当前机器。\n\n<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"exec\">\n<｜｜DSML｜｜ parameter name=\"input\" string=\"true\">console.log('ok')</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>"
+
+	var seenUpReq map[string]any
+	var callNum atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		seenUpReq = body
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		emit := func(evType string, data map[string]any) {
+			data["type"] = evType
+			b, _ := marshalJSONNoEscape(data)
+			_ = writeSSEFrame(w, flusher, sseFrame{Event: evType, Data: string(b)})
+		}
+		emit("response.created", map[string]any{"response": map[string]any{"id": "resp_diag", "model": "deepseek-flash", "status": "in_progress"}})
+		if callNum.Add(1) == 1 {
+			// Intentionally OMIT response.output_item.added to verify lazy stream filter init!
+			emit("response.output_text.delta", map[string]any{"item_id": "msg_lazy", "output_index": 0, "content_index": 0, "delta": dsmlText})
+			emit("response.output_text.done", map[string]any{"item_id": "msg_lazy", "output_index": 0, "content_index": 0, "text": dsmlText})
+			emit("response.output_item.done", map[string]any{
+				"output_index": 0,
+				"item": map[string]any{
+					"type": "message", "id": "msg_lazy", "role": "assistant", "phase": "final_answer", "status": "completed",
+					"content": []any{map[string]any{"type": "output_text", "text": dsmlText}},
+				},
+			})
+		} else {
+			// Turn 2: no tools -> DSML leaks -> must log status=LEAKED with exact reason=empty_allowed_tools!
+			emit("response.output_item.added", map[string]any{
+				"output_index": 0,
+				"item":         map[string]any{"type": "message", "id": "msg_leak", "role": "assistant", "phase": "final_answer", "status": "in_progress", "content": []any{}},
+			})
+			emit("response.output_text.delta", map[string]any{"item_id": "msg_leak", "output_index": 0, "content_index": 0, "delta": dsmlText})
+			emit("response.output_item.done", map[string]any{
+				"output_index": 0,
+				"item": map[string]any{
+					"type": "message", "id": "msg_leak", "role": "assistant", "phase": "final_answer", "status": "completed",
+					"content": []any{map[string]any{"type": "output_text", "text": dsmlText}},
+				},
+			})
+		}
+		emit("response.completed", map[string]any{"response": map[string]any{"id": "resp_diag", "model": "deepseek-flash", "status": "completed", "output": []any{}}})
+	}))
+	defer upstream.Close()
+
+	var logBuf bytes.Buffer
+	handler, err := New(Config{
+		UpstreamURL:  upstream.URL,
+		UpstreamMode: ModeDeepSeekResponses,
+		Logger:       log.New(&logBuf, "", 0),
+		DeepSeek:     DeepSeekConfig{TargetModel: "deepseek-flash", RestoreResponseModel: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Nested Chat-style tools (`{"type":"custom","custom":{"name":"exec"}}` and `{"type":"function","function":{"name":"wait"}}`)
+	//    must be unwrapped instead of silently dropped, AND lazy filter must recover DSML & flip phase to commentary!
+	req1, _ := json.Marshal(map[string]any{
+		"model":  "gpt-6-luna",
+		"stream": true,
+		"input":  "查看当前机器",
+		"tools": []any{
+			map[string]any{"type": "custom", "custom": map[string]any{"name": "exec", "description": "Run JS"}},
+			map[string]any{"type": "function", "function": map[string]any{"name": "wait", "parameters": map[string]any{"type": "object"}}},
+		},
+	})
+	rec1 := httptest.NewRecorder()
+	handler.ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/deepseek/v1/responses", bytes.NewReader(req1)))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("req1 status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+	upTools, _ := seenUpReq["tools"].([]any)
+	if len(upTools) != 2 {
+		t.Fatalf("nested tools were dropped! upstream tools=%+v", seenUpReq["tools"])
+	}
+	sse1 := rec1.Body.String()
+	if strings.Contains(sse1, "DSML") || !strings.Contains(sse1, `"type":"custom_tool_call"`) || !strings.Contains(sse1, `"phase":"commentary"`) {
+		t.Fatalf("lazy DSML recovery or phase flip failed:\n%s", sse1)
+	}
+	logs1 := logBuf.String()
+	for _, want := range []string{"raw_tools=2[nested_custom:exec,nested_function:wait]", "sent_tools=2[function:exec,function:wait]", "status=recovered", "lazy_msg=1"} {
+		if !strings.Contains(logs1, want) {
+			t.Fatalf("expected %q in logs:\n%s", want, logs1)
+		}
+	}
+
+	// 2. Request with empty tools must log status=LEAKED reason=empty_allowed_tools invokes=[exec] tag_ascii=...
+	logBuf.Reset()
+	req2, _ := json.Marshal(map[string]any{"model": "gpt-6-luna", "stream": true, "input": "查看当前机器"})
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/deepseek/v1/responses", bytes.NewReader(req2)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("req2 status=%d", rec2.Code)
+	}
+	logs2 := logBuf.String()
+	for _, want := range []string{"raw_tools=0[]", "status=LEAKED", "reason=empty_allowed_tools", "invokes=[exec]", `\uff5c\uff5cDSML\uff5c\uff5c`} {
+		if !strings.Contains(logs2, want) {
+			t.Fatalf("expected %q in leak diagnostic logs:\n%s", want, logs2)
+		}
 	}
 }

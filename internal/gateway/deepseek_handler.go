@@ -50,8 +50,18 @@ func (h *Handler) handleDeepSeekResponses(w http.ResponseWriter, r *http.Request
 		writeAPIError(w, http.StatusBadRequest, err.Error(), "invalid_request_error", nil)
 		return
 	}
-	h.logger.Printf("deepseek_responses: requested=%s target=%s stream=%t",
-		logField(tr.originalModel), logField(stringValue(tr.payload["model"])), tr.stream)
+	if tr.rawToolCount == 0 {
+		h.logger.Printf("deepseek_responses: requested=%s target=%s stream=%t raw_tools=0[] sent_tools=%d%s allowed=%d%s tool_choice=%s->%s tc_none=%t recover_dsml=%t prev_resp=%s raw_keys=%s",
+			logField(tr.originalModel), logField(stringValue(tr.payload["model"])), tr.stream,
+			tr.sentToolCount, tr.sentToolSum, len(tr.allowedToolNames), dsSummarizeAllowedTools(tr.allowedToolNames),
+			tr.rawToolChoice, tr.sentToolChoice, tr.toolChoiceNone, dsShouldRecoverDSML(tr), tr.prevRespStatus, tr.rawTopKeys)
+	} else {
+		h.logger.Printf("deepseek_responses: requested=%s target=%s stream=%t raw_tools=%d%s sent_tools=%d%s allowed=%d%s tool_choice=%s->%s tc_none=%t recover_dsml=%t prev_resp=%s",
+			logField(tr.originalModel), logField(stringValue(tr.payload["model"])), tr.stream,
+			tr.rawToolCount, tr.rawToolSummary, tr.sentToolCount, tr.sentToolSum,
+			len(tr.allowedToolNames), dsSummarizeAllowedTools(tr.allowedToolNames),
+			tr.rawToolChoice, tr.sentToolChoice, tr.toolChoiceNone, dsShouldRecoverDSML(tr), tr.prevRespStatus)
+	}
 
 	upstreamCtx := r.Context()
 	if !tr.stream {
@@ -158,7 +168,7 @@ func (h *Handler) handleDeepSeekResponses(w http.ResponseWriter, r *http.Request
 		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache, no-transform")
 		w.WriteHeader(upstreamResp.StatusCode)
-		if err := streamRewriteDeepSeekResponses(w, upstreamResp.Body, tr, h.deepseek, h.maxUpstreamBodySize); err != nil && r.Context().Err() == nil {
+		if err := streamRewriteDeepSeekResponses(w, upstreamResp.Body, tr, h.deepseek, h.maxUpstreamBodySize, h.logger); err != nil && r.Context().Err() == nil {
 			h.logger.Printf("deepseek_responses stream relay failed: %s", logField(err.Error()))
 		}
 		return
@@ -174,7 +184,7 @@ func (h *Handler) handleDeepSeekResponses(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	rewritten, err := transformDeepSeekNonStreamResponse(respBody, tr, h.deepseek)
+	rewritten, err := transformDeepSeekNonStreamResponse(respBody, tr, h.deepseek, h.logger)
 	if err != nil {
 		rewritten = respBody
 	}
@@ -204,6 +214,10 @@ func (h *Handler) handleDeepSeekChatCompletions(w http.ResponseWriter, r *http.R
 	origModel, _ := rawReq["model"].(string)
 	stream, _ := rawReq["stream"].(bool)
 	sanitized, hasStrict, allowedTools, toolChoiceNone := h.transformDeepSeekChatRequest(rawReq, false)
+	rawChatToolCount, rawChatToolSum := dsSummarizeTools(rawReq["tools"])
+	h.logger.Printf("deepseek_chat: requested=%s target=%s stream=%t raw_tools=%d%s allowed=%d%s tc_none=%t",
+		logField(origModel), logField(stringValue(sanitized["model"])), stream,
+		rawChatToolCount, rawChatToolSum, len(allowedTools), dsSummarizeAllowedTools(allowedTools), toolChoiceNone)
 
 	upstreamCtx := r.Context()
 	if !stream {
@@ -293,7 +307,7 @@ func (h *Handler) handleDeepSeekChatCompletions(w http.ResponseWriter, r *http.R
 		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache, no-transform")
 		w.WriteHeader(resp.StatusCode)
-		if err := streamRewriteDeepSeekChat(w, resp.Body, origModel, h.deepseek.RestoreResponseModel, allowedTools, toolChoiceNone, h.maxUpstreamBodySize); err != nil && r.Context().Err() == nil {
+		if err := streamRewriteDeepSeekChat(w, resp.Body, origModel, h.deepseek.RestoreResponseModel, allowedTools, toolChoiceNone, h.maxUpstreamBodySize, h.logger); err != nil && r.Context().Err() == nil {
 			h.logger.Printf("deepseek_chat stream relay failed: %s", logField(err.Error()))
 		}
 		return
@@ -308,7 +322,7 @@ func (h *Handler) handleDeepSeekChatCompletions(w http.ResponseWriter, r *http.R
 		writeAPIError(w, http.StatusBadGateway, "failed to read upstream response", "upstream_error", nil)
 		return
 	}
-	respBytes = dsRewriteChatNonStreamResponse(respBytes, origModel, h.deepseek.RestoreResponseModel, allowedTools, toolChoiceNone)
+	respBytes = dsRewriteChatNonStreamResponse(respBytes, origModel, h.deepseek.RestoreResponseModel, allowedTools, toolChoiceNone, h.logger)
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(respBytes)
@@ -335,6 +349,10 @@ func (h *Handler) handleDeepSeekMessages(w http.ResponseWriter, r *http.Request)
 	origModel, _ := rawReq["model"].(string)
 	stream, _ := rawReq["stream"].(bool)
 	sanitized, allowedTools, toolChoiceNone := h.transformDeepSeekMessagesRequest(rawReq)
+	rawMsgToolCount, rawMsgToolSum := dsSummarizeTools(rawReq["tools"])
+	h.logger.Printf("deepseek_messages: requested=%s target=%s stream=%t raw_tools=%d%s allowed=%d%s tc_none=%t",
+		logField(origModel), logField(stringValue(sanitized["model"])), stream,
+		rawMsgToolCount, rawMsgToolSum, len(allowedTools), dsSummarizeAllowedTools(allowedTools), toolChoiceNone)
 
 	encoded, err := encodeJSONLimited(sanitized, h.maxBodySize)
 	if err != nil {
@@ -406,7 +424,7 @@ func (h *Handler) handleDeepSeekMessages(w http.ResponseWriter, r *http.Request)
 		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache, no-transform")
 		w.WriteHeader(resp.StatusCode)
-		if err := streamRewriteDeepSeekMessages(w, resp.Body, origModel, h.deepseek.RestoreResponseModel, allowedTools, toolChoiceNone, h.maxUpstreamBodySize); err != nil && r.Context().Err() == nil {
+		if err := streamRewriteDeepSeekMessages(w, resp.Body, origModel, h.deepseek.RestoreResponseModel, allowedTools, toolChoiceNone, h.maxUpstreamBodySize, h.logger); err != nil && r.Context().Err() == nil {
 			h.logger.Printf("deepseek_messages stream relay failed: %s", logField(err.Error()))
 		}
 		return
@@ -421,7 +439,7 @@ func (h *Handler) handleDeepSeekMessages(w http.ResponseWriter, r *http.Request)
 		writeAnthropicAPIError(w, http.StatusBadGateway, "api_error", "failed to read upstream response")
 		return
 	}
-	respBytes = dsRewriteMessagesNonStreamResponse(respBytes, origModel, h.deepseek.RestoreResponseModel, allowedTools, toolChoiceNone)
+	respBytes = dsRewriteMessagesNonStreamResponse(respBytes, origModel, h.deepseek.RestoreResponseModel, allowedTools, toolChoiceNone, h.logger)
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(respBytes)
