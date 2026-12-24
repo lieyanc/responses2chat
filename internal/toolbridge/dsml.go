@@ -61,13 +61,41 @@ func ResolveAllowedToolName(rawName string, allowed map[string]bool, meta *ToolM
 		if sanitized, ok := meta.SanitizedByOrig[name]; ok && allowed[sanitized] {
 			return sanitized, true
 		}
-		for _, sep := range []string{"::", ".", "/"} {
-			if ns, sub, ok := strings.Cut(name, sep); ok && ns != "" && sub != "" {
+	}
+	for _, sep := range []string{"::", ".", "/"} {
+		if ns, sub, ok := strings.Cut(name, sep); ok && ns != "" && sub != "" {
+			if NormalizeToolNamespace(ns) == "" {
+				if allowed[sub] {
+					return sub, true
+				}
+				if meta != nil {
+					if sanitized, ok := meta.SanitizedByOrig[sub]; ok && allowed[sanitized] {
+						return sanitized, true
+					}
+				}
+				continue
+			}
+			if meta != nil {
 				if flat, found := meta.FlatByNamespaceKey[NSKey(ns, sub)]; found && allowed[flat] {
 					return flat, true
 				}
 			}
 		}
+	}
+	if strings.HasPrefix(name, DefaultFunctionNamespace+"__") {
+		sub := strings.TrimPrefix(name, DefaultFunctionNamespace+"__")
+		if sub != "" {
+			if allowed[sub] {
+				return sub, true
+			}
+			if meta != nil {
+				if sanitized, ok := meta.SanitizedByOrig[sub]; ok && allowed[sanitized] {
+					return sanitized, true
+				}
+			}
+		}
+	}
+	if meta != nil {
 		// Fallback: unique bare sub-tool name declared inside a namespace.
 		var uniqueFlat string
 		matches := 0

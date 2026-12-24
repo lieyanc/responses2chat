@@ -395,3 +395,94 @@ func TestConvertRequestConcatenatesConsecutiveReasoningItems(t *testing.T) {
 		t.Fatalf("messages=%#v", messages)
 	}
 }
+
+func TestConvertRequest_CodexResponsesLiteAdditionalToolsAndDefaultNamespace(t *testing.T) {
+	body := []byte(`{
+  "model": "gpt-6-luna",
+  "parallel_tool_calls": false,
+  "tool_choice": "auto",
+  "input": [
+    {
+      "id": "at_1",
+      "type": "additional_tools",
+      "role": "developer",
+      "tools": [
+        {
+          "type": "namespace",
+          "name": "functions",
+          "description": "",
+          "tools": [
+            {"type": "custom", "name": "exec", "description": "Run JS"},
+            {"type": "function", "name": "wait", "parameters": {"type": "object", "properties": {}}}
+          ]
+        },
+        {
+          "type": "namespace",
+          "name": "web",
+          "description": "Web tools",
+          "tools": [
+            {"type": "function", "name": "run", "parameters": {"type": "object", "properties": {}}}
+          ]
+        },
+        {
+          "type": "tool_search",
+          "execution": "client",
+          "description": "BM25 search",
+          "parameters": {
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"]
+          }
+        }
+      ]
+    },
+    {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "You are Codex."}]},
+    {"type": "agent_message", "sender": "reviewer", "content": "Check uname"},
+    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "查看当前机器"}]},
+    {"type": "custom_tool_call", "call_id": "call_1", "name": "exec", "namespace": "functions", "input": "console.log(1)"},
+    {"type": "custom_tool_call_output", "call_id": "call_1", "output": [{"type": "input_text", "text": "1"}]},
+    {"type": "tool_search_call", "call_id": "call_ts", "execution": "client", "arguments": {"query": "calendar"}},
+    {"type": "tool_search_output", "call_id": "call_ts", "status": "completed", "execution": "client", "tools": [
+      {"type": "namespace", "name": "calendar", "tools": [{"type": "function", "name": "list", "parameters": {"type": "object", "properties": {}}}]}
+    ]}
+  ]
+}`)
+
+	// Even when bridgeTools=false, presence of Responses Lite additional_tools auto-enables bridging.
+	got, meta, err := convertRequestWithOptions(body, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.toolMeta == nil {
+		t.Fatal("expected toolMeta initialized for Responses Lite request")
+	}
+
+	chatTools, ok := got["tools"].([]any)
+	if !ok || len(chatTools) != 5 {
+		t.Fatalf("expected 5 chat tools (exec, wait, web__run, tool_search, calendar__list), got %#v", got["tools"])
+	}
+	gotNames := make(map[string]bool)
+	for _, raw := range chatTools {
+		fn := raw.(map[string]any)["function"].(map[string]any)
+		gotNames[fn["name"].(string)] = true
+	}
+	for _, want := range []string{"exec", "wait", "web__run", "tool_search", "calendar__list"} {
+		if !gotNames[want] {
+			t.Fatalf("missing converted chat tool %q in %#v", want, gotNames)
+		}
+	}
+	if got["tool_choice"] != "auto" {
+		t.Fatalf("expected tool_choice auto (not downgraded to none), got %#v", got["tool_choice"])
+	}
+
+	msgs := got["messages"].([]any)
+	// developer, agent_message->user, user, assistant(exec), tool(call_1), assistant(tool_search), tool(call_ts)
+	if len(msgs) != 7 {
+		t.Fatalf("expected 7 chat messages, got %d: %#v", len(msgs), msgs)
+	}
+	execAssistant := msgs[3].(map[string]any)
+	execTC := execAssistant["tool_calls"].([]any)[0].(map[string]any)["function"].(map[string]any)
+	if execTC["name"] != "exec" {
+		t.Fatalf("expected custom_tool_call in default 'functions' namespace to map to bare 'exec', got %#v", execTC)
+	}
+}

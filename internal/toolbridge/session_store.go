@@ -14,6 +14,7 @@ type SessionSnapshot struct {
 	ResponseID       string
 	Instructions     string
 	HistoryItems     []map[string]any
+	EffectiveTools   []map[string]any
 	ToolMeta         *ToolMeta
 	AllowedToolNames map[string]bool
 	UpdatedAt        time.Time
@@ -69,6 +70,7 @@ func (s *SessionStore) SaveSession(snap *SessionSnapshot) {
 		ResponseID:       snap.ResponseID,
 		Instructions:     snap.Instructions,
 		HistoryItems:     deepCloneItems(snap.HistoryItems),
+		EffectiveTools:   deepCloneItems(snap.EffectiveTools),
 		ToolMeta:         snap.ToolMeta.Clone(),
 		AllowedToolNames: cloneStringSet(snap.AllowedToolNames),
 		UpdatedAt:        time.Now(),
@@ -109,6 +111,7 @@ func (s *SessionStore) GetSession(responseID string) (*SessionSnapshot, bool) {
 		ResponseID:       snap.ResponseID,
 		Instructions:     snap.Instructions,
 		HistoryItems:     deepCloneItems(snap.HistoryItems),
+		EffectiveTools:   deepCloneItems(snap.EffectiveTools),
 		ToolMeta:         snap.ToolMeta.Clone(),
 		AllowedToolNames: cloneStringSet(snap.AllowedToolNames),
 		UpdatedAt:        snap.UpdatedAt,

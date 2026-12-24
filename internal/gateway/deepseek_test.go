@@ -1854,3 +1854,349 @@ func TestDeepSeekMode_NestedToolsUnwrapLazyStreamFilterAndDiagnostics(t *testing
 		}
 	}
 }
+
+func TestDeepSeekMode_CodexResponsesLiteCodeModeEndToEnd(t *testing.T) {
+	const leakedExecDSML = "我会先收集当前机器信息。\n\n" +
+		"<｜｜DSML｜｜ calls>\n" +
+		"<｜｜DSML｜｜ invoke name=\"exec\">\n" +
+		"<｜｜DSML｜｜ parameter name=\"input\" string=\"true\">const r = await tools.exec_command({cmd: \"uname -a\"});\ntext(r.output);</｜｜DSML｜｜ parameter>\n" +
+		"</｜｜DSML｜｜ invoke>\n" +
+		"</｜｜DSML｜｜ calls>"
+
+	var upReqs []map[string]any
+	var mu sync.Mutex
+	var turn atomic.Int32
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		upReqs = append(upReqs, body)
+		mu.Unlock()
+
+		n := turn.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		emit := func(evType string, data map[string]any) {
+			data["type"] = evType
+			b, _ := marshalJSONNoEscape(data)
+			_ = writeSSEFrame(w, flusher, sseFrame{Event: evType, Data: string(b)})
+		}
+
+		switch n {
+		case 1:
+			// Turn 1: reasoning WITHOUT summary field + message leaking DSML exec invocation.
+			emit("response.created", map[string]any{"response": map[string]any{"id": "resp_rlite_1", "model": "deepseek-flash", "status": "in_progress"}})
+			emit("response.output_item.added", map[string]any{
+				"output_index": 0,
+				"item":         map[string]any{"type": "reasoning", "id": "rs_rlite_1", "status": "in_progress", "content": []any{}},
+			})
+			emit("response.reasoning_text.delta", map[string]any{"item_id": "rs_rlite_1", "output_index": 0, "content_index": 0, "delta": "Use exec tool."})
+			emit("response.output_item.done", map[string]any{
+				"output_index": 0,
+				"item": map[string]any{
+					"type": "reasoning", "id": "rs_rlite_1", "status": "completed",
+					"content": []any{map[string]any{"type": "reasoning_text", "text": "Use exec tool."}},
+				},
+			})
+			emit("response.output_item.added", map[string]any{
+				"output_index": 1,
+				"item":         map[string]any{"type": "message", "id": "msg_rlite_1", "role": "assistant", "phase": "final_answer", "status": "in_progress", "content": []any{}},
+			})
+			emit("response.output_text.delta", map[string]any{"item_id": "msg_rlite_1", "output_index": 1, "content_index": 0, "delta": leakedExecDSML})
+			emit("response.output_text.done", map[string]any{"item_id": "msg_rlite_1", "output_index": 1, "content_index": 0, "text": leakedExecDSML})
+			emit("response.output_item.done", map[string]any{
+				"output_index": 1,
+				"item": map[string]any{
+					"type": "message", "id": "msg_rlite_1", "role": "assistant", "phase": "final_answer", "status": "completed",
+					"content": []any{map[string]any{"type": "output_text", "text": leakedExecDSML}},
+				},
+			})
+			emit("response.completed", map[string]any{"response": map[string]any{"id": "resp_rlite_1", "model": "deepseek-flash", "status": "completed", "output": []any{}}})
+
+		default:
+			// Turn 2 / Turn 3: final answer or bridged tool_search call.
+			emit("response.created", map[string]any{"response": map[string]any{"id": "resp_rlite_2", "model": "deepseek-flash", "status": "in_progress"}})
+			if n == 3 {
+				emit("response.output_item.added", map[string]any{
+					"output_index": 0,
+					"item":         map[string]any{"type": "function_call", "id": "fc_ts", "call_id": "call_ts_1", "name": "tool_search", "arguments": "", "status": "in_progress"},
+				})
+				emit("response.function_call_arguments.delta", map[string]any{"item_id": "fc_ts", "output_index": 0, "delta": `{"query":"calendar","limit":3}`})
+				emit("response.function_call_arguments.done", map[string]any{"item_id": "fc_ts", "output_index": 0, "arguments": `{"query":"calendar","limit":3}`})
+				emit("response.output_item.done", map[string]any{
+					"output_index": 0,
+					"item":         map[string]any{"type": "function_call", "id": "fc_ts", "call_id": "call_ts_1", "name": "tool_search", "arguments": `{"query":"calendar","limit":3}`, "status": "completed"},
+				})
+			} else {
+				emit("response.output_item.added", map[string]any{
+					"output_index": 0,
+					"item":         map[string]any{"type": "message", "id": "msg_rlite_2", "role": "assistant", "status": "in_progress", "content": []any{}},
+				})
+				emit("response.output_text.delta", map[string]any{"item_id": "msg_rlite_2", "output_index": 0, "content_index": 0, "delta": "当前机器为 macOS arm64。"})
+				emit("response.output_item.done", map[string]any{
+					"output_index": 0,
+					"item": map[string]any{
+						"type": "message", "id": "msg_rlite_2", "role": "assistant", "status": "completed",
+						"content": []any{map[string]any{"type": "output_text", "text": "当前机器为 macOS arm64。"}},
+					},
+				})
+			}
+			emit("response.completed", map[string]any{"response": map[string]any{"id": "resp_rlite_2", "model": "deepseek-flash", "status": "completed", "output": []any{}}})
+		}
+	}))
+	defer upstream.Close()
+
+	var logBuf bytes.Buffer
+	handler, err := New(Config{
+		UpstreamURL:  upstream.URL,
+		UpstreamMode: ModeDeepSeekResponses,
+		Logger:       log.New(&logBuf, "", 0),
+		DeepSeek: DeepSeekConfig{
+			TargetModel:              "deepseek-flash",
+			RestoreResponseModel:     true,
+			MapWebSearch:             true,
+			EnableReadURL:            true,
+			MirrorReasoningToSummary: false, // Default in production: summary must STILL be [] (never missing/null)!
+			SessionStore:             toolbridge.NewSessionStore(time.Hour, 128),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	additionalToolsItem := map[string]any{
+		"id":   "at_codex_1",
+		"type": "additional_tools",
+		"role": "developer",
+		"tools": []any{
+			map[string]any{
+				"type":        "namespace",
+				"name":        "functions",
+				"description": "",
+				"tools": []any{
+					map[string]any{"type": "custom", "name": "exec", "description": "Execute JS in Codex code mode."},
+					map[string]any{"type": "custom", "name": "apply_patch", "description": "Patch files."},
+					map[string]any{"type": "function", "name": "wait", "parameters": map[string]any{"type": "object", "properties": map[string]any{}}},
+				},
+			},
+			map[string]any{
+				"type":        "namespace",
+				"name":        "web",
+				"description": "Standalone web tools",
+				"tools": []any{
+					map[string]any{"type": "function", "name": "run", "parameters": map[string]any{"type": "object", "properties": map[string]any{}}},
+				},
+			},
+			map[string]any{
+				"type":        "tool_search",
+				"execution":   "client",
+				"description": "BM25 deferred tool search",
+				"parameters": map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"query": map[string]any{"type": "string"}, "limit": map[string]any{"type": "integer"}},
+					"required":   []any{"query"},
+				},
+			},
+		},
+	}
+
+	// Turn 1: Exact Codex gpt-6-luna Responses Lite payload (no top-level tools or instructions).
+	turn1Req, _ := json.Marshal(map[string]any{
+		"model":               "gpt-6-luna",
+		"stream":              true,
+		"store":               false,
+		"parallel_tool_calls": false,
+		"tool_choice":         "auto",
+		"include":             []any{"reasoning.encrypted_content"},
+		"reasoning":           map[string]any{"effort": "ultra", "context": "all_turns"},
+		"client_metadata":     map[string]any{"x-codex-turn-metadata": "{}"},
+		"prompt_cache_key":    "sess_1",
+		"text":                map[string]any{"verbosity": "medium"},
+		"input": []any{
+			additionalToolsItem,
+			map[string]any{
+				"id":   "msg_dev",
+				"type": "message",
+				"role": "developer",
+				"content": []any{
+					map[string]any{"type": "input_text", "text": "You are Codex in code mode."},
+				},
+				"internal_chat_message_metadata_passthrough": map[string]any{"content_item_kinds": []any{"model.base_instructions"}},
+			},
+			map[string]any{
+				"id":   "msg_user",
+				"type": "message",
+				"role": "user",
+				"content": []any{
+					map[string]any{"type": "input_text", "text": "查看当前机器"},
+				},
+			},
+		},
+	})
+	rec1 := httptest.NewRecorder()
+	handler.ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/deepseek/v1/responses", bytes.NewReader(turn1Req)))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("turn1 status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+
+	up1 := upReqs[0]
+	if _, leakedMeta := up1["client_metadata"]; leakedMeta {
+		t.Fatalf("client_metadata leaked to DeepSeek: %+v", up1)
+	}
+	if up1["reasoning"].(map[string]any)["effort"] != "max" {
+		t.Fatalf("expected effort ultra->max, got %+v", up1["reasoning"])
+	}
+	up1Tools, _ := up1["tools"].([]any)
+	if len(up1Tools) != 5 {
+		t.Fatalf("expected 5 tools extracted from additional_tools (exec, apply_patch, wait, web__run, tool_search), got %d: %+v", len(up1Tools), up1Tools)
+	}
+	up1In := up1["input"].([]any)
+	if len(up1In) != 2 {
+		t.Fatalf("expected additional_tools stripped from DeepSeek input (leaving developer+user), got %d: %+v", len(up1In), up1In)
+	}
+
+	sse1 := rec1.Body.String()
+	if strings.Contains(sse1, "DSML") {
+		t.Fatalf("DSML leaked in Turn 1 SSE:\n%s", sse1)
+	}
+	if strings.Contains(sse1, `"namespace":"functions"`) || strings.Contains(sse1, "functions__exec") {
+		t.Fatalf("default 'functions' namespace leaked to client:\n%s", sse1)
+	}
+	for _, want := range []string{
+		`"type":"reasoning"`,
+		`"summary":[]`,
+		`"encrypted_content":"r2c_rs_rs_rlite_1"`,
+		`"type":"custom_tool_call"`,
+		`"name":"exec"`,
+		`"type":"response.custom_tool_call_input.delta"`,
+		`"call_id":"call_`,
+	} {
+		if !strings.Contains(sse1, want) {
+			t.Fatalf("Turn 1 SSE missing %q:\n%s", want, sse1)
+		}
+	}
+	if !strings.Contains(logBuf.String(), "add_tools=5[") || !strings.Contains(logBuf.String(), "recover_dsml=true") {
+		t.Fatalf("expected add_tools and recover_dsml=true in diagnostic logs:\n%s", logBuf.String())
+	}
+
+	// Turn 2: Codex stateless replay with incremental additional_tools, custom_tool_call in "functions" namespace,
+	// structured array output with input_image + internal metadata, and omitted reasoning (verifies thinking-mode placeholder synthesis!).
+	turn2Req, _ := json.Marshal(map[string]any{
+		"model":               "gpt-6-luna",
+		"stream":              true,
+		"parallel_tool_calls": false,
+		"tool_choice":         "auto",
+		"reasoning":           map[string]any{"effort": "high"},
+		"input": []any{
+			additionalToolsItem,
+			map[string]any{"type": "message", "role": "developer", "content": []any{map[string]any{"type": "input_text", "text": "You are Codex."}}},
+			map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": "查看当前机器"}}},
+			// Intentionally omit reasoning before custom_tool_call to verify dsEnsureThinkingReasoningItems safeguard!
+			map[string]any{
+				"type":      "custom_tool_call",
+				"call_id":   "call_exec_1",
+				"name":      "exec",
+				"namespace": "functions",
+				"input":     `const r = await tools.exec_command({cmd: "uname -a"}); text(r.output);`,
+			},
+			map[string]any{
+				"type":    "custom_tool_call_output",
+				"call_id": "call_exec_1",
+				"output": []any{
+					map[string]any{
+						"type": "input_text",
+						"text": "Darwin arm64",
+					},
+					map[string]any{
+						"type":                                       "input_image",
+						"image_url":                                  "data:image/png;base64,AAA",
+						"detail":                                     "original",
+						"internal_chat_message_metadata_passthrough": map[string]any{"provenance": "tool"},
+					},
+				},
+			},
+			map[string]any{
+				"id":   "at_codex_2",
+				"type": "additional_tools",
+				"role": "developer",
+				"tools": []any{
+					map[string]any{
+						"type": "namespace",
+						"name": "functions",
+						"tools": []any{
+							map[string]any{"type": "function", "name": "view_image", "parameters": map[string]any{"type": "object", "properties": map[string]any{}}},
+						},
+					},
+				},
+			},
+			map[string]any{"type": "compaction_trigger"},
+		},
+	})
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/deepseek/v1/responses", bytes.NewReader(turn2Req)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("turn2 status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+
+	up2 := upReqs[1]
+	up2Tools := up2["tools"].([]any)
+	if len(up2Tools) != 6 {
+		t.Fatalf("expected 6 merged tools after incremental additional_tools, got %d: %+v", len(up2Tools), up2Tools)
+	}
+	up2In := up2["input"].([]any)
+	// developer, user, synthesized reasoning, function_call(exec), function_call_output
+	if len(up2In) != 5 {
+		t.Fatalf("expected 5 normalized Turn-2 input items, got %d: %+v", len(up2In), up2In)
+	}
+	if up2In[2].(map[string]any)["type"] != "reasoning" {
+		t.Fatalf("expected synthesized reasoning item before function_call in thinking mode, got %+v", up2In[2])
+	}
+	fc2 := up2In[3].(map[string]any)
+	if fc2["type"] != "function_call" || fc2["name"] != "exec" {
+		t.Fatalf("expected custom_tool_call(namespace=functions,name=exec) to normalize to function_call(exec), got %+v", fc2)
+	}
+	fco2 := up2In[4].(map[string]any)
+	outParts := fco2["output"].([]any)
+	imgPart := outParts[1].(map[string]any)
+	if _, leakedPassthrough := imgPart["internal_chat_message_metadata_passthrough"]; leakedPassthrough {
+		t.Fatalf("internal_chat_message_metadata_passthrough leaked in tool output image: %+v", imgPart)
+	}
+
+	// Turn 3: Client tool_search + web_search together -> tool_search bridged as function and reverse-translated to tool_search_call!
+	turn3Req, _ := json.Marshal(map[string]any{
+		"model":  "gpt-6-luna",
+		"stream": true,
+		"input": []any{
+			map[string]any{
+				"type": "additional_tools",
+				"role": "developer",
+				"tools": []any{
+					map[string]any{"type": "web_search"},
+					map[string]any{
+						"type":        "tool_search",
+						"execution":   "client",
+						"description": "BM25 search",
+						"parameters":  map[string]any{"type": "object", "properties": map[string]any{"query": map[string]any{"type": "string"}}},
+					},
+				},
+			},
+			map[string]any{"type": "message", "role": "user", "content": "search calendar tools"},
+		},
+	})
+	rec3 := httptest.NewRecorder()
+	handler.ServeHTTP(rec3, httptest.NewRequest(http.MethodPost, "/deepseek/v1/responses", bytes.NewReader(turn3Req)))
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("turn3 status=%d body=%s", rec3.Code, rec3.Body.String())
+	}
+	sse3 := rec3.Body.String()
+	for _, want := range []string{
+		`"type":"tool_search_call"`,
+		`"execution":"client"`,
+		`"query":"calendar"`,
+	} {
+		if !strings.Contains(sse3, want) {
+			t.Fatalf("Turn 3 bridged tool_search_call missing %q:\n%s", want, sse3)
+		}
+	}
+}

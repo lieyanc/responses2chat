@@ -513,11 +513,12 @@ func (s *streamState) emitToolPending(tool *streamTool, finishing bool) error {
 			tool.origName = tool.name
 		}
 
-		// Structured bridged calls (builtin apply_patch, local_shell, shell) need
-		// complete JSON arguments before emitting output_item.added.
+		// Structured bridged calls (builtin apply_patch, local_shell, shell, tool_search)
+		// need complete JSON arguments before emitting output_item.added.
 		if !finishing && (tool.bridgeKind == toolbridge.CallKindBuiltinApplyPatch ||
 			tool.bridgeKind == toolbridge.CallKindLocalShell ||
-			tool.bridgeKind == toolbridge.CallKindShell) {
+			tool.bridgeKind == toolbridge.CallKindShell ||
+			tool.bridgeKind == toolbridge.CallKindToolSearch) {
 			return nil
 		}
 
@@ -546,7 +547,7 @@ func (s *streamState) emitToolPending(tool *streamTool, finishing bool) error {
 				"namespace": tool.namespace,
 				"arguments": "",
 			}
-		case toolbridge.CallKindBuiltinApplyPatch, toolbridge.CallKindLocalShell, toolbridge.CallKindShell:
+		case toolbridge.CallKindBuiltinApplyPatch, toolbridge.CallKindLocalShell, toolbridge.CallKindShell, toolbridge.CallKindToolSearch:
 			addedItem = tool.item(s.meta.toolMeta, "in_progress")
 		default:
 			addedItem = map[string]any{
@@ -573,14 +574,18 @@ func (s *streamState) emitToolPending(tool *streamTool, finishing bool) error {
 		case toolbridge.CallKindWrappedCustom:
 			if extracted := tool.extractor.Feed(delta); extracted != "" {
 				tool.emittedCustomDelta = true
-				return s.writer.event("response.custom_tool_call_input.delta", map[string]any{
+				ev := map[string]any{
 					"item_id":      tool.id,
 					"output_index": tool.outputIndex,
 					"delta":        extracted,
-				})
+				}
+				if tool.callID != "" {
+					ev["call_id"] = tool.callID
+				}
+				return s.writer.event("response.custom_tool_call_input.delta", ev)
 			}
 			return nil
-		case toolbridge.CallKindBuiltinApplyPatch, toolbridge.CallKindLocalShell, toolbridge.CallKindShell:
+		case toolbridge.CallKindBuiltinApplyPatch, toolbridge.CallKindLocalShell, toolbridge.CallKindShell, toolbridge.CallKindToolSearch:
 			return nil
 		default:
 			return s.writer.event("response.function_call_arguments.delta", map[string]any{
@@ -707,22 +712,30 @@ func (s *streamState) finish() error {
 		case toolbridge.CallKindWrappedCustom:
 			rawInput := toolbridge.ExtractWrappedCustomInput(tool.arguments.String())
 			if !tool.emittedCustomDelta && rawInput != "" {
-				if err := s.writer.event("response.custom_tool_call_input.delta", map[string]any{
+				deltaEv := map[string]any{
 					"item_id":      tool.id,
 					"output_index": tool.outputIndex,
 					"delta":        rawInput,
-				}); err != nil {
+				}
+				if tool.callID != "" {
+					deltaEv["call_id"] = tool.callID
+				}
+				if err := s.writer.event("response.custom_tool_call_input.delta", deltaEv); err != nil {
 					return err
 				}
 			}
-			if err := s.writer.event("response.custom_tool_call_input.done", map[string]any{
+			doneEv := map[string]any{
 				"item_id":      tool.id,
 				"output_index": tool.outputIndex,
 				"input":        rawInput,
-			}); err != nil {
+			}
+			if tool.callID != "" {
+				doneEv["call_id"] = tool.callID
+			}
+			if err := s.writer.event("response.custom_tool_call_input.done", doneEv); err != nil {
 				return err
 			}
-		case toolbridge.CallKindBuiltinApplyPatch, toolbridge.CallKindLocalShell, toolbridge.CallKindShell:
+		case toolbridge.CallKindBuiltinApplyPatch, toolbridge.CallKindLocalShell, toolbridge.CallKindShell, toolbridge.CallKindToolSearch:
 			// Structured call items do not emit function_call_arguments.done.
 		default:
 			doneName := tool.name

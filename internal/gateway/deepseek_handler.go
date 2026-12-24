@@ -50,11 +50,17 @@ func (h *Handler) handleDeepSeekResponses(w http.ResponseWriter, r *http.Request
 		writeAPIError(w, http.StatusBadRequest, err.Error(), "invalid_request_error", nil)
 		return
 	}
-	if tr.rawToolCount == 0 {
+	if tr.rawToolCount == 0 && tr.addToolItemCount == 0 {
 		h.logger.Printf("deepseek_responses: requested=%s target=%s stream=%t raw_tools=0[] sent_tools=%d%s allowed=%d%s tool_choice=%s->%s tc_none=%t recover_dsml=%t prev_resp=%s raw_keys=%s",
 			logField(tr.originalModel), logField(stringValue(tr.payload["model"])), tr.stream,
 			tr.sentToolCount, tr.sentToolSum, len(tr.allowedToolNames), dsSummarizeAllowedTools(tr.allowedToolNames),
 			tr.rawToolChoice, tr.sentToolChoice, tr.toolChoiceNone, dsShouldRecoverDSML(tr), tr.prevRespStatus, tr.rawTopKeys)
+	} else if tr.addToolItemCount > 0 {
+		h.logger.Printf("deepseek_responses: requested=%s target=%s stream=%t raw_tools=%d%s add_tools=%d%s sent_tools=%d%s allowed=%d%s tool_choice=%s->%s tc_none=%t recover_dsml=%t prev_resp=%s",
+			logField(tr.originalModel), logField(stringValue(tr.payload["model"])), tr.stream,
+			tr.rawToolCount, tr.rawToolSummary, tr.addToolCount, tr.addToolSummary, tr.sentToolCount, tr.sentToolSum,
+			len(tr.allowedToolNames), dsSummarizeAllowedTools(tr.allowedToolNames),
+			tr.rawToolChoice, tr.sentToolChoice, tr.toolChoiceNone, dsShouldRecoverDSML(tr), tr.prevRespStatus)
 	} else {
 		h.logger.Printf("deepseek_responses: requested=%s target=%s stream=%t raw_tools=%d%s sent_tools=%d%s allowed=%d%s tool_choice=%s->%s tc_none=%t recover_dsml=%t prev_resp=%s",
 			logField(tr.originalModel), logField(stringValue(tr.payload["model"])), tr.stream,
@@ -772,14 +778,12 @@ func dsComputeDowngradeFlags(curr dsTransformFlags, tr *dsTransformedRequest, er
 }
 
 func dsRequestHasWebSearch(rawReq map[string]any) bool {
-	tools, ok := rawReq["tools"].([]any)
-	if !ok {
-		return false
+	if tools, ok := rawReq["tools"].([]any); ok && dsToolSliceHasWebSearch(tools) {
+		return true
 	}
-	for _, el := range tools {
-		if m, ok := el.(map[string]any); ok {
-			t, _ := m["type"].(string)
-			if t == "web_search" || t == "deepseek_web_search" || strings.HasPrefix(t, "web_search_preview") {
+	if addLists, count := toolbridge.ExtractAdditionalToolLists(rawReq["input"]); count > 0 {
+		for _, list := range addLists {
+			if dsToolSliceHasWebSearch(list) {
 				return true
 			}
 		}

@@ -317,3 +317,95 @@ func TestExtractDSML_UnicodePipesNamespaceBareNameAndDiagnose(t *testing.T) {
 		t.Fatalf("unexpected diagnostic for unallowed tool: %+v", d2)
 	}
 }
+
+func TestMergeResponsesToolLists_ResponsesLiteIncrementalAndDefaultFunctionsNamespace(t *testing.T) {
+	input := []any{
+		map[string]any{
+			"id":   "at_1",
+			"type": "additional_tools",
+			"role": "developer",
+			"tools": []any{
+				map[string]any{
+					"type":        "namespace",
+					"name":        "functions",
+					"description": "",
+					"tools": []any{
+						map[string]any{"type": "custom", "name": "exec", "description": "v1"},
+						map[string]any{"type": "function", "name": "wait", "parameters": map[string]any{"type": "object"}},
+					},
+				},
+				map[string]any{
+					"type":        "namespace",
+					"name":        "mcp__docs",
+					"description": "Docs v1",
+					"tools": []any{
+						map[string]any{"type": "function", "name": "search"},
+					},
+				},
+				map[string]any{
+					"type":      "tool_search",
+					"execution": "client",
+					"parameters": map[string]any{
+						"type":       "object",
+						"properties": map[string]any{"query": map[string]any{"type": "string"}},
+					},
+				},
+			},
+		},
+		map[string]any{"type": "message", "role": "user", "content": "hi"},
+		map[string]any{
+			"id":   "at_2",
+			"type": "additional_tools",
+			"role": "developer",
+			"tools": []any{
+				map[string]any{
+					"type": "namespace",
+					"name": "functions",
+					"tools": []any{
+						map[string]any{"type": "custom", "name": "exec", "description": "v2"},
+						map[string]any{"type": "function", "name": "view_image"},
+					},
+				},
+				map[string]any{
+					"type":        "namespace",
+					"name":        "mcp__docs",
+					"description": "Docs v2",
+					"tools": []any{
+						map[string]any{"type": "function", "name": "get_page"},
+					},
+				},
+			},
+		},
+	}
+
+	lists, itemCount := ExtractAdditionalToolLists(input)
+	if itemCount != 2 || len(lists) != 2 {
+		t.Fatalf("ExtractAdditionalToolLists got itemCount=%d len=%d", itemCount, len(lists))
+	}
+	merged := MergeResponsesToolLists(lists...)
+	// Expected: exec (v2), wait, mcp__docs (search + get_page), tool_search, view_image
+	if len(merged) != 5 {
+		t.Fatalf("expected 5 merged tools, got %d: %+v", len(merged), merged)
+	}
+	execTool := merged[0].(map[string]any)
+	if execTool["name"] != "exec" || execTool["description"] != "v2" {
+		t.Fatalf("expected exec updated in-place to v2, got %+v", execTool)
+	}
+	docsNS := merged[2].(map[string]any)
+	if docsNS["type"] != "namespace" || docsNS["name"] != "mcp__docs" || docsNS["description"] != "Docs v2" {
+		t.Fatalf("unexpected docs namespace: %+v", docsNS)
+	}
+	docsSubs := docsNS["tools"].([]any)
+	if len(docsSubs) != 2 {
+		t.Fatalf("expected 2 merged subtools in mcp__docs, got %+v", docsSubs)
+	}
+
+	// Verify default "functions" namespace prefixes resolve to bare top-level tool names.
+	allowed := map[string]bool{"exec": true, "wait": true}
+	for _, rawName := range []string{"exec", "functions::exec", "functions.exec", "functions/exec", "functions__exec"} {
+		got, ok := ResolveAllowedToolName(rawName, allowed, NewToolMeta())
+		if !ok || got != "exec" {
+			t.Fatalf("ResolveAllowedToolName(%q) = (%q, %t), want (\"exec\", true)", rawName, got, ok)
+		}
+	}
+}

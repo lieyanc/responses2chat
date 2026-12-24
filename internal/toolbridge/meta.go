@@ -7,10 +7,26 @@ import (
 )
 
 const (
+	// DefaultFunctionNamespace is the reserved namespace name under which
+	// OpenAI/Codex Responses Lite groups bare top-level function and custom tools.
+	DefaultFunctionNamespace = "functions"
+
 	BuiltinApplyPatchFuncName = "__r2c_builtin_apply_patch"
 	LocalShellFuncName        = "__r2c_local_shell"
 	ShellFuncName             = "__r2c_shell"
+	ToolSearchFuncName        = "__r2c_tool_search"
 )
+
+// NormalizeToolNamespace normalizes an OpenAI/Codex tool namespace.
+// Bare top-level tools wrapped in the reserved "functions" namespace behave
+// identically to tools with no namespace.
+func NormalizeToolNamespace(ns string) string {
+	trimmed := strings.TrimSpace(ns)
+	if trimmed == "" || trimmed == DefaultFunctionNamespace {
+		return ""
+	}
+	return trimmed
+}
 
 // NamespaceTarget records the original OpenAI namespace & tool name for a
 // flattened function tool.
@@ -32,6 +48,8 @@ type ToolMeta struct {
 	BuiltinApplyPatch  string                     // bridged function name if {"type":"apply_patch"} was present
 	LocalShellFunc     string                     // bridged function name if {"type":"local_shell"} was present
 	ShellFunc          string                     // bridged function name if {"type":"shell"} was present
+	ToolSearchFunc     string                     // bridged function name if client {"type":"tool_search"} was bridged to function
+	NativeToolSearch   bool                       // true if native client {"type":"tool_search"} is active
 }
 
 func NewToolMeta() *ToolMeta {
@@ -71,6 +89,8 @@ func (m *ToolMeta) Clone() *ToolMeta {
 	cp.BuiltinApplyPatch = m.BuiltinApplyPatch
 	cp.LocalShellFunc = m.LocalShellFunc
 	cp.ShellFunc = m.ShellFunc
+	cp.ToolSearchFunc = m.ToolSearchFunc
+	cp.NativeToolSearch = m.NativeToolSearch
 	return cp
 }
 
@@ -85,7 +105,9 @@ func (m *ToolMeta) HasBridges() bool {
 		len(m.NamespaceByFlat) > 0 ||
 		m.BuiltinApplyPatch != "" ||
 		m.LocalShellFunc != "" ||
-		m.ShellFunc != ""
+		m.ShellFunc != "" ||
+		m.ToolSearchFunc != "" ||
+		m.NativeToolSearch
 }
 
 // CallKind classifies how a bridged upstream function_call should be rewritten
@@ -99,12 +121,16 @@ const (
 	CallKindBuiltinApplyPatch
 	CallKindLocalShell
 	CallKindShell
+	CallKindToolSearch
 )
 
 // ClassifyFunctionCall inspects an upstream function call name against ToolMeta.
 func (m *ToolMeta) ClassifyFunctionCall(name string) (kind CallKind, origName, namespace string) {
 	if m == nil || name == "" {
 		return CallKindNative, name, ""
+	}
+	if (m.ToolSearchFunc != "" && name == m.ToolSearchFunc) || (m.NativeToolSearch && name == "tool_search") {
+		return CallKindToolSearch, "tool_search", ""
 	}
 	if m.BuiltinApplyPatch != "" && name == m.BuiltinApplyPatch {
 		return CallKindBuiltinApplyPatch, "apply_patch", ""
@@ -142,6 +168,8 @@ func (m *ToolMeta) RewriteFunctionCallItem(id, callID, name, arguments, status s
 	}
 	kind, origName, ns := m.ClassifyFunctionCall(name)
 	switch kind {
+	case CallKindToolSearch:
+		return BuildToolSearchCallItem(id, callID, arguments, status)
 	case CallKindBuiltinApplyPatch:
 		var op map[string]any
 		_ = json.Unmarshal([]byte(arguments), &op)
@@ -426,5 +454,337 @@ func ShellDefinition() (string, map[string]any) {
 		},
 		"required":             []any{"commands"},
 		"additionalProperties": false,
+	}
+}
+
+// ToolSearchDefinition returns description + JSON Schema parameters for a
+// bridged client-executed {"type":"tool_search"} tool.
+func ToolSearchDefinition(tool map[string]any) (string, map[string]any) {
+	desc := ""
+	if tool != nil {
+		desc, _ = tool["description"].(string)
+	}
+	if strings.TrimSpace(desc) == "" {
+		desc = "Search over deferred tool metadata and load matching tools."
+	}
+	if tool != nil {
+		if params, ok := tool["parameters"].(map[string]any); ok && len(params) > 0 {
+			cp := cloneMapShallowRecursive(params)
+			if cp["type"] == "object" && cp["properties"] == nil {
+				cp["properties"] = map[string]any{}
+			}
+			return desc, cp
+		}
+	}
+	return desc, map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"query": map[string]any{
+				"type":        "string",
+				"description": "Search query for deferred tools.",
+			},
+			"limit": map[string]any{
+				"type":        "integer",
+				"description": "Maximum number of tools to return.",
+			},
+		},
+		"required":             []any{"query"},
+		"additionalProperties": false,
+	}
+}
+
+// BuildToolSearchCallItem constructs a Responses API tool_search_call item with
+// parsed JSON arguments (matching Codex's ToolSearchCall wire schema).
+func BuildToolSearchCallItem(id, callID, arguments, status string) map[string]any {
+	if status == "" {
+		status = "completed"
+	}
+	var argsVal any
+	if trimmed := strings.TrimSpace(arguments); trimmed != "" {
+		_ = json.Unmarshal([]byte(trimmed), &argsVal)
+	}
+	if argsVal == nil {
+		argsVal = map[string]any{}
+	}
+	return map[string]any{
+		"id":        id,
+		"type":      "tool_search_call",
+		"call_id":   callID,
+		"execution": "client",
+		"arguments": argsVal,
+		"status":    status,
+	}
+}
+
+// ExtractAdditionalToolLists scans a Responses API `input` value for Codex
+// Responses Lite `{"type":"additional_tools","tools":[...]}` items in
+// chronological order, returning each item's tools slice and the number of
+// `additional_tools` items encountered.
+func ExtractAdditionalToolLists(rawInput any) (lists [][]any, itemCount int) {
+	items, ok := rawInput.([]any)
+	if !ok || len(items) == 0 {
+		return nil, 0
+	}
+	for _, raw := range items {
+		m, ok := raw.(map[string]any)
+		if !ok || m == nil {
+			continue
+		}
+		t, _ := m["type"].(string)
+		if t != "additional_tools" {
+			continue
+		}
+		itemCount++
+		if tools, ok := m["tools"].([]any); ok && len(tools) > 0 {
+			lists = append(lists, tools)
+		}
+	}
+	return lists, itemCount
+}
+
+// ExtractDiscoveredToolSearchLists collects `tools` arrays from
+// `{"type":"tool_search_output","tools":[...]}` items in `input` so discovered
+// tools remain callable on follow-up turns when native `tool_search` is bridged
+// to a function tool.
+func ExtractDiscoveredToolSearchLists(rawInput any) [][]any {
+	items, ok := rawInput.([]any)
+	if !ok || len(items) == 0 {
+		return nil
+	}
+	var lists [][]any
+	for _, raw := range items {
+		m, ok := raw.(map[string]any)
+		if !ok || m == nil {
+			continue
+		}
+		t, _ := m["type"].(string)
+		if t != "tool_search_output" {
+			continue
+		}
+		if tools, ok := m["tools"].([]any); ok && len(tools) > 0 {
+			lists = append(lists, tools)
+		}
+	}
+	return lists
+}
+
+// MergeResponsesToolLists merges one or more Responses API tool slices in
+// chronological order (e.g. session snapshot tools, incremental Responses Lite
+// `additional_tools` items, discovered `tool_search_output` tools, and top-level
+// `tools`).
+//
+// Any reserved default `"functions"` (or empty-named) namespace is unwrapped so
+// its inner function and custom tools become top-level tools. When a later list
+// redeclares an existing tool or singleton, the newer definition replaces the
+// earlier one in-place; when a later list redeclares an existing non-default
+// namespace, its inner tools are merged by tool name.
+func MergeResponsesToolLists(lists ...[]any) []any {
+	var merged []any
+	indexByKey := make(map[string]int)
+
+	var ingest func(entry any)
+	ingest = func(entry any) {
+		tool, ok := entry.(map[string]any)
+		if !ok || tool == nil {
+			// Preserve non-object entries verbatim so downstream schema validators
+			// report the expected error.
+			merged = append(merged, entry)
+			return
+		}
+		tType, _ := tool["type"].(string)
+		switch tType {
+		case "namespace":
+			rawNS, _ := tool["name"].(string)
+			nsName := NormalizeToolNamespace(rawNS)
+			innerTools, _ := tool["tools"].([]any)
+			if nsName == "" {
+				for _, sub := range innerTools {
+					subMap, ok := sub.(map[string]any)
+					if !ok || subMap == nil {
+						continue
+					}
+					cp := cloneMapShallowRecursive(subMap)
+					if st, _ := cp["type"].(string); st == "" {
+						cp["type"] = "function"
+					}
+					ingest(cp)
+				}
+				return
+			}
+
+			key := "ns:" + nsName
+			if idx, exists := indexByKey[key]; exists {
+				existingNS, _ := merged[idx].(map[string]any)
+				if desc, _ := tool["description"].(string); desc != "" {
+					existingNS["description"] = desc
+				}
+				existingSubs, _ := existingNS["tools"].([]any)
+				existingNS["tools"] = mergeNamespaceSubTools(existingSubs, innerTools)
+				return
+			}
+			cp := cloneMapShallowRecursive(tool)
+			cp["name"] = nsName
+			cp["tools"] = mergeNamespaceSubTools(nil, innerTools)
+			indexByKey[key] = len(merged)
+			merged = append(merged, cp)
+
+		case "function", "custom":
+			name := extractResponsesToolName(tool, tType)
+			cp := cloneMapShallowRecursive(tool)
+			if name == "" {
+				merged = append(merged, cp)
+				return
+			}
+			key := "tool:" + name
+			if idx, exists := indexByKey[key]; exists {
+				merged[idx] = cp
+				return
+			}
+			indexByKey[key] = len(merged)
+			merged = append(merged, cp)
+
+		case "tool_search":
+			cp := cloneMapShallowRecursive(tool)
+			const key = "singleton:tool_search"
+			if idx, exists := indexByKey[key]; exists {
+				merged[idx] = cp
+				return
+			}
+			indexByKey[key] = len(merged)
+			merged = append(merged, cp)
+
+		case "web_search", "deepseek_web_search":
+			cp := cloneMapShallowRecursive(tool)
+			const key = "singleton:web_search"
+			if idx, exists := indexByKey[key]; exists {
+				merged[idx] = cp
+				return
+			}
+			indexByKey[key] = len(merged)
+			merged = append(merged, cp)
+
+		case "deepseek_read_url":
+			cp := cloneMapShallowRecursive(tool)
+			const key = "singleton:deepseek_read_url"
+			if idx, exists := indexByKey[key]; exists {
+				merged[idx] = cp
+				return
+			}
+			indexByKey[key] = len(merged)
+			merged = append(merged, cp)
+
+		case "apply_patch", "local_shell", "shell":
+			cp := cloneMapShallowRecursive(tool)
+			key := "builtin:" + tType
+			if idx, exists := indexByKey[key]; exists {
+				merged[idx] = cp
+				return
+			}
+			indexByKey[key] = len(merged)
+			merged = append(merged, cp)
+
+		default:
+			cp := cloneMapShallowRecursive(tool)
+			if strings.HasPrefix(tType, "web_search_preview") {
+				const key = "singleton:web_search"
+				if idx, exists := indexByKey[key]; exists {
+					merged[idx] = cp
+					return
+				}
+				indexByKey[key] = len(merged)
+			}
+			merged = append(merged, cp)
+		}
+	}
+
+	for _, list := range lists {
+		for _, entry := range list {
+			ingest(entry)
+		}
+	}
+	return merged
+}
+
+func mergeNamespaceSubTools(existing []any, incoming []any) []any {
+	out := make([]any, 0, len(existing)+len(incoming))
+	idxByName := make(map[string]int, len(existing)+len(incoming))
+
+	appendOrReplace := func(raw any) {
+		m, ok := raw.(map[string]any)
+		if !ok || m == nil {
+			return
+		}
+		cp := cloneMapShallowRecursive(m)
+		subType, _ := cp["type"].(string)
+		if subType == "" {
+			subType = "function"
+			cp["type"] = "function"
+		}
+		name := extractResponsesToolName(cp, subType)
+		if name == "" {
+			out = append(out, cp)
+			return
+		}
+		if idx, found := idxByName[name]; found {
+			out[idx] = cp
+			return
+		}
+		idxByName[name] = len(out)
+		out = append(out, cp)
+	}
+
+	for _, el := range existing {
+		appendOrReplace(el)
+	}
+	for _, el := range incoming {
+		appendOrReplace(el)
+	}
+	return out
+}
+
+func extractResponsesToolName(tool map[string]any, nestedKey string) string {
+	if name, _ := tool["name"].(string); name != "" {
+		return name
+	}
+	if nestedKey != "" {
+		if nested, ok := tool[nestedKey].(map[string]any); ok {
+			if name, _ := nested["name"].(string); name != "" {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
+func cloneMapShallowRecursive(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	cp := make(map[string]any, len(m))
+	for k, v := range m {
+		cp[k] = cloneAnyRecursive(v)
+	}
+	return cp
+}
+
+func cloneSliceRecursive(s []any) []any {
+	if s == nil {
+		return nil
+	}
+	cp := make([]any, len(s))
+	for i, v := range s {
+		cp[i] = cloneAnyRecursive(v)
+	}
+	return cp
+}
+
+func cloneAnyRecursive(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		return cloneMapShallowRecursive(x)
+	case []any:
+		return cloneSliceRecursive(x)
+	default:
+		return v
 	}
 }

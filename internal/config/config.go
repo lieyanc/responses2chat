@@ -370,7 +370,7 @@ func validateDeepSeekOptions(ds DeepSeek) error {
 	}
 	if eff := ds.DefaultReasoningEffort; eff != "" {
 		switch eff {
-		case "none", "minimal", "low", "medium", "high", "xhigh", "max":
+		case "none", "minimal", "low", "medium", "high", "xhigh", "ultra", "max":
 		default:
 			return fmt.Errorf("invalid deepseek.default_reasoning_effort %q", eff)
 		}

@@ -21,6 +21,9 @@ func dsShouldRecoverDSML(tr *dsTransformedRequest) bool {
 func dsRecoveredRawItem(call toolbridge.DSMLCall, meta *toolbridge.ToolMeta) map[string]any {
 	id := newID("fc")
 	callID := newID("call")
+	if meta != nil && meta.NativeToolSearch && call.Name == "tool_search" {
+		return toolbridge.BuildToolSearchCallItem(id, callID, call.Arguments, "completed")
+	}
 	if meta != nil && meta.NativeCustomTools[call.Name] {
 		rawInput := toolbridge.ExtractWrappedCustomInput(call.Arguments)
 		if call.RawBody != "" && call.Arguments == "{}" {
@@ -35,12 +38,18 @@ func dsRecoveredRawItem(call toolbridge.DSMLCall, meta *toolbridge.ToolMeta) map
 			"status":  "completed",
 		}
 	}
+	args := call.Arguments
+	if meta != nil && meta.WrappedCustomTools[call.Name] && call.RawBody != "" && args == "{}" {
+		if b, err := marshalJSONNoEscape(map[string]string{"input": call.RawBody}); err == nil {
+			args = string(b)
+		}
+	}
 	return map[string]any{
 		"id":        id,
 		"type":      "function_call",
 		"call_id":   callID,
 		"name":      call.Name,
-		"arguments": call.Arguments,
+		"arguments": args,
 		"status":    "completed",
 	}
 }
@@ -70,8 +79,12 @@ func dsRecoverOutputList(rawOutputs []map[string]any, tr *dsTransformedRequest) 
 			clean, calls := toolbridge.ExtractDSML(content, tr.allowedToolNames, tr.toolMeta)
 			if len(calls) > 0 {
 				msgCalls = append(msgCalls, calls...)
-				cp["content"] = clean
-				hasRemainingContent = clean != ""
+				if clean != "" {
+					cp["content"] = []any{map[string]any{"type": "output_text", "text": clean, "annotations": []any{}}}
+					hasRemainingContent = true
+				} else {
+					cp["content"] = []any{}
+				}
 			} else {
 				hasRemainingContent = true
 			}
@@ -178,20 +191,25 @@ func transformDeepSeekNonStreamResponse(
 }
 
 func dsRecoveredCallNamesFromDiff(rawBefore, cleanAfter []map[string]any) []string {
+	isRecoveredCallType := func(t any) bool {
+		return t == "function_call" || t == "custom_tool_call" || t == "tool_search_call"
+	}
 	beforeCalls := 0
 	for _, it := range rawBefore {
-		if it != nil && (it["type"] == "function_call" || it["type"] == "custom_tool_call") {
+		if it != nil && isRecoveredCallType(it["type"]) {
 			beforeCalls++
 		}
 	}
 	var names []string
 	afterCalls := 0
 	for _, it := range cleanAfter {
-		if it != nil && (it["type"] == "function_call" || it["type"] == "custom_tool_call") {
+		if it != nil && isRecoveredCallType(it["type"]) {
 			afterCalls++
 			if afterCalls > beforeCalls {
 				if name, _ := it["name"].(string); name != "" {
 					names = append(names, name)
+				} else if it["type"] == "tool_search_call" {
+					names = append(names, "tool_search")
 				}
 			}
 		}
@@ -747,6 +765,7 @@ func streamRewriteDeepSeekResponses(
 									if err := emitter.emit("response.custom_tool_call_input.delta", map[string]any{
 										"type":         "response.custom_tool_call_input.delta",
 										"item_id":      itemID,
+										"call_id":      callID,
 										"output_index": tracker.downOutIdx,
 										"delta":        extracted,
 									}); err != nil {
@@ -767,14 +786,14 @@ func streamRewriteDeepSeekResponses(
 								return err
 							}
 							continue
-						case toolbridge.CallKindBuiltinApplyPatch, toolbridge.CallKindLocalShell, toolbridge.CallKindShell:
+						case toolbridge.CallKindBuiltinApplyPatch, toolbridge.CallKindLocalShell, toolbridge.CallKindShell, toolbridge.CallKindToolSearch:
 							// Defer emitting structured call item until arguments JSON completes.
 							continue
 						}
 					}
 				}
-				if mirrorReasoning && iType == "reasoning" {
-					if _, hasSummary := item["summary"]; !hasSummary {
+				if iType == "reasoning" {
+					if sum, ok := item["summary"].([]any); !ok || sum == nil {
 						item["summary"] = []any{}
 					}
 				}
@@ -1008,12 +1027,15 @@ func streamRewriteDeepSeekResponses(
 							"output_index": tracker.downOutIdx,
 							"delta":        extracted,
 						}
+						if tracker.callID != "" {
+							customEv["call_id"] = tracker.callID
+						}
 						if err := emitter.emit("response.custom_tool_call_input.delta", customEv); err != nil {
 							return err
 						}
 					}
 					continue
-				case toolbridge.CallKindBuiltinApplyPatch, toolbridge.CallKindLocalShell, toolbridge.CallKindShell:
+				case toolbridge.CallKindBuiltinApplyPatch, toolbridge.CallKindLocalShell, toolbridge.CallKindShell, toolbridge.CallKindToolSearch:
 					tracker.argsBuf.WriteString(delta)
 					continue
 				case toolbridge.CallKindNamespaceFunc:
@@ -1052,6 +1074,9 @@ func streamRewriteDeepSeekResponses(
 							"output_index": tracker.downOutIdx,
 							"delta":        rawInput,
 						}
+						if tracker.callID != "" {
+							deltaEv["call_id"] = tracker.callID
+						}
 						if err := emitter.emit("response.custom_tool_call_input.delta", deltaEv); err != nil {
 							return err
 						}
@@ -1062,11 +1087,14 @@ func streamRewriteDeepSeekResponses(
 						"output_index": tracker.downOutIdx,
 						"input":        rawInput,
 					}
+					if tracker.callID != "" {
+						doneEv["call_id"] = tracker.callID
+					}
 					if err := emitter.emit("response.custom_tool_call_input.done", doneEv); err != nil {
 						return err
 					}
 					continue
-				case toolbridge.CallKindBuiltinApplyPatch, toolbridge.CallKindLocalShell, toolbridge.CallKindShell:
+				case toolbridge.CallKindBuiltinApplyPatch, toolbridge.CallKindLocalShell, toolbridge.CallKindShell, toolbridge.CallKindToolSearch:
 					if tracker.argsBuf.Len() == 0 && fullArgs != "" {
 						tracker.argsBuf.WriteString(fullArgs)
 					}
@@ -1177,10 +1205,12 @@ func streamRewriteDeepSeekResponses(
 								return err
 							}
 						}
+						rawItem := dsCloneMap(item)
+						rawCompletedOutputs = append(rawCompletedOutputs, rawItem)
+						rewrittenMsg := dsRewriteOutputItem(item, tr, cfg)
 						payload["output_index"] = m.downOutIdx
-						payload["item"] = item
-						rawCompletedOutputs = append(rawCompletedOutputs, dsCloneMap(item))
-						finalRewrittenOutputs = append(finalRewrittenOutputs, dsCloneMap(item))
+						payload["item"] = rewrittenMsg
+						finalRewrittenOutputs = append(finalRewrittenOutputs, dsCloneMap(rewrittenMsg))
 						if err := emitter.emit(ev.Event, payload); err != nil {
 							return err
 						}
@@ -1236,7 +1266,8 @@ func streamRewriteDeepSeekResponses(
 				var downOutIdx int
 				if tracker != nil && (tracker.kind == toolbridge.CallKindBuiltinApplyPatch ||
 					tracker.kind == toolbridge.CallKindLocalShell ||
-					tracker.kind == toolbridge.CallKindShell) {
+					tracker.kind == toolbridge.CallKindShell ||
+					tracker.kind == toolbridge.CallKindToolSearch) {
 					downOutIdx = allocOutIdx()
 					addedItem := dsCloneMap(rewritten)
 					addedItem["status"] = "in_progress"
@@ -1369,6 +1400,7 @@ func dsEmitSynthesizedToolCall(emitter *dsStreamEmitter, outputIndex int, rewrit
 	switch iType {
 	case "custom_tool_call":
 		rawInput, _ := rewritten["input"].(string)
+		callID, _ := rewritten["call_id"].(string)
 		added := dsCloneMap(rewritten)
 		added["status"] = "in_progress"
 		added["input"] = ""
@@ -1380,21 +1412,29 @@ func dsEmitSynthesizedToolCall(emitter *dsStreamEmitter, outputIndex int, rewrit
 			return err
 		}
 		if rawInput != "" {
-			if err := emitter.emit("response.custom_tool_call_input.delta", map[string]any{
+			deltaEv := map[string]any{
 				"type":         "response.custom_tool_call_input.delta",
 				"item_id":      itemID,
 				"output_index": outputIndex,
 				"delta":        rawInput,
-			}); err != nil {
+			}
+			if callID != "" {
+				deltaEv["call_id"] = callID
+			}
+			if err := emitter.emit("response.custom_tool_call_input.delta", deltaEv); err != nil {
 				return err
 			}
 		}
-		if err := emitter.emit("response.custom_tool_call_input.done", map[string]any{
+		doneEv := map[string]any{
 			"type":         "response.custom_tool_call_input.done",
 			"item_id":      itemID,
 			"output_index": outputIndex,
 			"input":        rawInput,
-		}); err != nil {
+		}
+		if callID != "" {
+			doneEv["call_id"] = callID
+		}
+		if err := emitter.emit("response.custom_tool_call_input.done", doneEv); err != nil {
 			return err
 		}
 		return emitter.emit("response.output_item.done", map[string]any{
@@ -1403,7 +1443,7 @@ func dsEmitSynthesizedToolCall(emitter *dsStreamEmitter, outputIndex int, rewrit
 			"item":         rewritten,
 		})
 
-	case "apply_patch_call", "local_shell_call", "shell_call":
+	case "apply_patch_call", "local_shell_call", "shell_call", "tool_search_call":
 		added := dsCloneMap(rewritten)
 		added["status"] = "in_progress"
 		if err := emitter.emit("response.output_item.added", map[string]any{
@@ -1489,7 +1529,11 @@ func dsExtractMessageOutputText(item map[string]any) string {
 func dsSetMessageOutputText(item map[string]any, cleanText string) {
 	switch c := item["content"].(type) {
 	case string:
-		item["content"] = cleanText
+		if cleanText != "" {
+			item["content"] = []any{map[string]any{"type": "output_text", "text": cleanText, "annotations": []any{}}}
+		} else {
+			item["content"] = []any{}
+		}
 	case []any:
 		out := make([]any, 0, len(c))
 		setFirst := false
@@ -1608,6 +1652,9 @@ func dsRewriteOutputItem(item map[string]any, tr *dsTransformedRequest, cfg Deep
 			cp["summary"] = []any{
 				map[string]any{"type": "summary_text", "text": strings.Join(texts, "\n")},
 			}
+		} else if sum, ok := cp["summary"].([]any); !ok || sum == nil {
+			// Codex ResponseItem::Reasoning requires a non-null JSON array for summary.
+			cp["summary"] = []any{}
 		}
 		if wantsEncrypted && hasReasoningText && cfg.SessionStore != nil {
 			if _, hasEnc := cp["encrypted_content"]; !hasEnc {
@@ -1618,6 +1665,23 @@ func dsRewriteOutputItem(item map[string]any, tr *dsTransformedRequest, cfg Deep
 					}
 					cp["encrypted_content"] = encToken
 				}
+			}
+		}
+		return cp
+	}
+
+	if iType == "message" {
+		if role, _ := cp["role"].(string); role == "" {
+			cp["role"] = "assistant"
+		}
+		switch c := cp["content"].(type) {
+		case nil:
+			cp["content"] = []any{}
+		case string:
+			if c != "" {
+				cp["content"] = []any{map[string]any{"type": "output_text", "text": c, "annotations": []any{}}}
+			} else {
+				cp["content"] = []any{}
 			}
 		}
 		return cp
@@ -1679,6 +1743,7 @@ func dsSaveTurnToStore(sessStore *toolbridge.SessionStore, respID string, tr *ds
 		ResponseID:       respID,
 		Instructions:     tr.instructions,
 		HistoryItems:     history,
+		EffectiveTools:   tr.effectiveTools,
 		ToolMeta:         tr.toolMeta,
 		AllowedToolNames: tr.allowedToolNames,
 	})
