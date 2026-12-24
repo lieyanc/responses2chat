@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/pretty"
@@ -29,6 +30,19 @@ var Template []byte
 // relative to the working directory.
 const DefaultPath = "config.json"
 
+const (
+	ModeChatCompletions   = "chat_completions"
+	ModeDeepSeekResponses = "deepseek_responses"
+
+	ConflictStrategyAuto       = "auto"
+	ConflictStrategyAlwaysWrap = "always_wrap"
+	ConflictStrategyNeverWrap  = "never_wrap"
+
+	defaultDeepSeekTargetModel = "deepseek-flash"
+	defaultSessionCacheTTL     = 2 * time.Hour
+	defaultSessionMaxEntries   = 4096
+)
+
 const maxConfigSize = 1 << 20
 
 // Update carries the settings consumed by `responses2chat update`. Empty
@@ -40,8 +54,80 @@ type Update struct {
 	Repo         string `json:"repo"`
 }
 
+// SessionCache configures bounded in-memory state used in deepseek_responses
+// mode for previous_response_id stitching and reasoning_text continuity.
+type SessionCache struct {
+	Enabled    *bool  `json:"enabled"`
+	TTL        string `json:"ttl"`
+	MaxEntries int    `json:"max_entries"`
+}
+
+func (s SessionCache) EnabledOrDefault() bool {
+	return s.Enabled == nil || *s.Enabled
+}
+
+func (s SessionCache) TTLDuration() (time.Duration, error) {
+	raw := strings.TrimSpace(s.TTL)
+	if raw == "" {
+		return defaultSessionCacheTTL, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("invalid deepseek.session_cache.ttl %q: must be a positive duration", raw)
+	}
+	return d, nil
+}
+
+func (s SessionCache) MaxEntriesOrDefault() int {
+	if s.MaxEntries <= 0 {
+		return defaultSessionMaxEntries
+	}
+	return s.MaxEntries
+}
+
+// DeepSeek carries settings used when upstream_mode is "deepseek_responses".
+type DeepSeek struct {
+	TargetModel              string            `json:"target_model"`
+	ModelMap                 map[string]string `json:"model_map"`
+	RestoreResponseModel     *bool             `json:"restore_response_model"`
+	MapWebSearch             *bool             `json:"map_web_search"`
+	EnableReadURL            *bool             `json:"enable_read_url"`
+	ConflictStrategy         string            `json:"conflict_strategy"`
+	MirrorReasoningToSummary bool              `json:"mirror_reasoning_to_summary"`
+	DefaultReasoningEffort   string            `json:"default_reasoning_effort"`
+	SessionCache             SessionCache      `json:"session_cache"`
+}
+
+func (d DeepSeek) TargetModelOrDefault() string {
+	if m := strings.TrimSpace(d.TargetModel); m != "" {
+		return m
+	}
+	return defaultDeepSeekTargetModel
+}
+
+func (d DeepSeek) RestoreResponseModelEnabled() bool {
+	return d.RestoreResponseModel == nil || *d.RestoreResponseModel
+}
+
+func (d DeepSeek) MapWebSearchEnabled() bool {
+	return d.MapWebSearch == nil || *d.MapWebSearch
+}
+
+func (d DeepSeek) EnableReadURLEnabled() bool {
+	return d.EnableReadURL == nil || *d.EnableReadURL
+}
+
+func (d DeepSeek) ConflictStrategyOrDefault() string {
+	s := strings.ToLower(strings.TrimSpace(d.ConflictStrategy))
+	if s == "" {
+		return ConflictStrategyAuto
+	}
+	return s
+}
+
 type Config struct {
 	ListenAddr                 string `json:"listen_addr"`
+	UpstreamMode               string `json:"upstream_mode"`
 	UpstreamBaseURL            string `json:"upstream_base_url"`
 	UpstreamChatCompletionsURL string `json:"upstream_chat_completions_url"`
 	// UpstreamProxyURL routes upstream requests through the given proxy
@@ -53,8 +139,23 @@ type Config struct {
 	// fields removed, when the upstream rejects it with a 400 error naming
 	// unsupported parameters (e.g. "Unsupported parameter(s): `prompt_cache_key`").
 	// A pointer so that a missing key defaults to enabled.
-	RetryUnsupportedParams *bool  `json:"retry_unsupported_params"`
-	Update                 Update `json:"update"`
+	RetryUnsupportedParams *bool `json:"retry_unsupported_params"`
+	// BridgeTools enables bidirectional tool bridging (custom/apply_patch,
+	// namespace, local_shell, shell) in chat_completions mode.
+	// In deepseek_responses mode, full tool preservation/bridging is always active.
+	BridgeTools bool     `json:"bridge_tools"`
+	DeepSeek    DeepSeek `json:"deepseek"`
+	Update      Update   `json:"update"`
+}
+
+// EffectiveUpstreamMode returns the normalized upstream_mode, defaulting to
+// chat_completions when absent for full backward compatibility.
+func (c Config) EffectiveUpstreamMode() string {
+	mode := strings.ToLower(strings.TrimSpace(c.UpstreamMode))
+	if mode == "" {
+		return ModeChatCompletions
+	}
+	return mode
 }
 
 // RetryUnsupportedParamsEnabled reports the retry_unsupported_params
@@ -78,9 +179,17 @@ func Load(path string) (Config, error) {
 	if cfg.ListenAddr == "" {
 		cfg.ListenAddr = ":8080"
 	}
+	cfg.UpstreamMode = strings.ToLower(strings.TrimSpace(cfg.UpstreamMode))
+	if cfg.UpstreamMode == "" {
+		cfg.UpstreamMode = ModeChatCompletions
+	}
 	cfg.UpstreamBaseURL = strings.TrimSpace(cfg.UpstreamBaseURL)
 	cfg.UpstreamChatCompletionsURL = strings.TrimSpace(cfg.UpstreamChatCompletionsURL)
 	cfg.UpstreamProxyURL = strings.TrimSpace(cfg.UpstreamProxyURL)
+	cfg.DeepSeek.TargetModel = strings.TrimSpace(cfg.DeepSeek.TargetModel)
+	cfg.DeepSeek.ConflictStrategy = strings.ToLower(strings.TrimSpace(cfg.DeepSeek.ConflictStrategy))
+	cfg.DeepSeek.DefaultReasoningEffort = strings.ToLower(strings.TrimSpace(cfg.DeepSeek.DefaultReasoningEffort))
+	cfg.DeepSeek.SessionCache.TTL = strings.TrimSpace(cfg.DeepSeek.SessionCache.TTL)
 	return cfg, nil
 }
 
@@ -103,18 +212,48 @@ func (c Config) ProxyURL() (*url.URL, error) {
 
 // ValidateServer checks the fields required to run the gateway.
 func (c Config) ValidateServer() error {
-	if c.UpstreamBaseURL == "" && c.UpstreamChatCompletionsURL == "" {
-		return fmt.Errorf("upstream_base_url or upstream_chat_completions_url is required")
-	}
 	if _, err := c.ProxyURL(); err != nil {
 		return err
 	}
-	if c.UpstreamChatCompletionsURL != "" {
-		if err := validateUpstreamURL("upstream_chat_completions_url", c.UpstreamChatCompletionsURL, true); err != nil {
+	switch c.EffectiveUpstreamMode() {
+	case ModeChatCompletions:
+		if c.UpstreamBaseURL == "" && c.UpstreamChatCompletionsURL == "" {
+			return fmt.Errorf("upstream_base_url or upstream_chat_completions_url is required")
+		}
+		if c.UpstreamChatCompletionsURL != "" {
+			if err := validateUpstreamURL("upstream_chat_completions_url", c.UpstreamChatCompletionsURL, true); err != nil {
+				return err
+			}
+		} else if err := validateUpstreamURL("upstream_base_url", c.UpstreamBaseURL, false); err != nil {
 			return err
 		}
-	} else if err := validateUpstreamURL("upstream_base_url", c.UpstreamBaseURL, false); err != nil {
-		return err
+	case ModeDeepSeekResponses:
+		if c.UpstreamBaseURL == "" {
+			return fmt.Errorf("upstream_base_url is required when upstream_mode is %q", ModeDeepSeekResponses)
+		}
+		if err := validateUpstreamURL("upstream_base_url", c.UpstreamBaseURL, false); err != nil {
+			return err
+		}
+		switch c.DeepSeek.ConflictStrategyOrDefault() {
+		case ConflictStrategyAuto, ConflictStrategyAlwaysWrap, ConflictStrategyNeverWrap:
+		default:
+			return fmt.Errorf("invalid deepseek.conflict_strategy %q: must be auto, always_wrap or never_wrap", c.DeepSeek.ConflictStrategy)
+		}
+		if eff := c.DeepSeek.DefaultReasoningEffort; eff != "" {
+			switch eff {
+			case "none", "minimal", "low", "medium", "high", "xhigh", "max":
+			default:
+				return fmt.Errorf("invalid deepseek.default_reasoning_effort %q", eff)
+			}
+		}
+		if _, err := c.DeepSeek.SessionCache.TTLDuration(); err != nil {
+			return err
+		}
+		if c.DeepSeek.SessionCache.MaxEntries < 0 {
+			return fmt.Errorf("invalid deepseek.session_cache.max_entries %d: must be >= 0", c.DeepSeek.SessionCache.MaxEntries)
+		}
+	default:
+		return fmt.Errorf("invalid upstream_mode %q: must be %q or %q", c.UpstreamMode, ModeChatCompletions, ModeDeepSeekResponses)
 	}
 	return nil
 }

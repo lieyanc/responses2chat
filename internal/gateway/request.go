@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/lieyan/responses2chat/internal/toolbridge"
 )
 
 type requestMeta struct {
@@ -13,11 +15,16 @@ type requestMeta struct {
 	appliedToolChoice any
 	stream            bool
 	reasoning         bool
+	toolMeta          *toolbridge.ToolMeta
 }
 
 const maxModelNameBytes = 512
 
 func convertRequest(body []byte, reasoningPassthrough bool) (map[string]any, requestMeta, error) {
+	return convertRequestWithOptions(body, reasoningPassthrough, false)
+}
+
+func convertRequestWithOptions(body []byte, reasoningPassthrough, bridgeTools bool) (map[string]any, requestMeta, error) {
 	src, err := decodeJSONObject(bytes.NewReader(body))
 	if err != nil {
 		return nil, requestMeta{}, fmt.Errorf("invalid JSON request: %w", err)
@@ -41,6 +48,29 @@ func convertRequest(body []byte, reasoningPassthrough bool) (map[string]any, req
 	// Disable storage explicitly instead of advertising state the gateway cannot use.
 	dst["store"] = false
 
+	var toolMeta *toolbridge.ToolMeta
+	if bridgeTools {
+		toolMeta = toolbridge.NewToolMeta()
+	}
+
+	tools, err := convertToolsWithBridge(src["tools"], toolMeta)
+	if err != nil {
+		return nil, requestMeta{}, err
+	}
+	if len(tools.chat) > 0 {
+		dst["tools"] = tools.chat
+	}
+	meta.appliedTools = tools.responses
+	meta.toolMeta = toolMeta
+	choice, choiceOK, err := convertToolChoiceWithBridge(src["tool_choice"], tools, toolMeta)
+	if err != nil {
+		return nil, requestMeta{}, err
+	}
+	if choiceOK {
+		dst["tool_choice"] = choice.chat
+		meta.appliedToolChoice = choice.responses
+	}
+
 	messages := make([]any, 0)
 	if rawInstructions, exists := src["instructions"]; exists && rawInstructions != nil {
 		instructions, ok := rawInstructions.(string)
@@ -53,7 +83,7 @@ func convertRequest(body []byte, reasoningPassthrough bool) (map[string]any, req
 		})
 	}
 	if input, ok := src["input"]; ok && input != nil {
-		converted, err := convertInput(input, reasoningPassthrough)
+		converted, err := convertInputWithBridge(input, reasoningPassthrough, toolMeta)
 		if err != nil {
 			return nil, requestMeta{}, err
 		}
@@ -106,23 +136,6 @@ func convertRequest(body []byte, reasoningPassthrough bool) (map[string]any, req
 		}
 	}
 
-	tools, err := convertTools(src["tools"])
-	if err != nil {
-		return nil, requestMeta{}, err
-	}
-	if len(tools.chat) > 0 {
-		dst["tools"] = tools.chat
-	}
-	meta.appliedTools = tools.responses
-	choice, choiceOK, err := convertToolChoice(src["tool_choice"], tools)
-	if err != nil {
-		return nil, requestMeta{}, err
-	}
-	if choiceOK {
-		dst["tool_choice"] = choice.chat
-		meta.appliedToolChoice = choice.responses
-	}
-
 	if rawStream, exists := src["stream"]; exists {
 		stream, ok := rawStream.(bool)
 		if !ok {
@@ -153,18 +166,18 @@ func object(value any) (map[string]any, bool) {
 	return v, ok
 }
 
-func convertInput(input any, reasoningPassthrough bool) ([]any, error) {
+func convertInputWithBridge(input any, reasoningPassthrough bool, toolMeta *toolbridge.ToolMeta) ([]any, error) {
 	switch value := input.(type) {
 	case string:
 		return []any{map[string]any{"role": "user", "content": value}}, nil
 	case []any:
-		return convertItems(value, reasoningPassthrough)
+		return convertItemsWithBridge(value, reasoningPassthrough, toolMeta)
 	default:
 		return nil, errors.New("input must be a string or an array of input items")
 	}
 }
 
-func convertItems(items []any, reasoningPassthrough bool) ([]any, error) {
+func convertItemsWithBridge(items []any, reasoningPassthrough bool, toolMeta *toolbridge.ToolMeta) ([]any, error) {
 	messages := make([]any, 0, len(items))
 	lastAssistant := -1
 	pendingReasoning := ""
@@ -216,7 +229,7 @@ func convertItems(items []any, reasoningPassthrough bool) ([]any, error) {
 				pendingReasoning = ""
 			}
 		case "function_call":
-			call, err := convertFunctionCall(item, path)
+			call, err := convertFunctionCallWithBridge(item, path, toolMeta)
 			if err != nil {
 				return nil, err
 			}
@@ -236,6 +249,39 @@ func convertItems(items []any, reasoningPassthrough bool) ([]any, error) {
 			}
 		case "function_call_output":
 			message, err := convertFunctionOutput(item, path)
+			if err != nil {
+				return nil, err
+			}
+			messages = append(messages, message)
+			lastAssistant = -1
+			pendingReasoning = ""
+		case "custom_tool_call", "apply_patch_call", "local_shell_call", "shell_call":
+			if toolMeta == nil {
+				continue
+			}
+			call, err := convertBridgedCallToChat(item, itemType, path, toolMeta)
+			if err != nil {
+				return nil, err
+			}
+			if lastAssistant < 0 {
+				assistant := map[string]any{
+					"role":       "assistant",
+					"tool_calls": []any{call},
+				}
+				attachReasoning(assistant)
+				messages = append(messages, assistant)
+				lastAssistant = len(messages) - 1
+			} else {
+				assistant := messages[lastAssistant].(map[string]any)
+				calls, _ := assistant["tool_calls"].([]any)
+				assistant["tool_calls"] = append(calls, call)
+				attachReasoning(assistant)
+			}
+		case "custom_tool_call_output", "apply_patch_call_output", "local_shell_call_output", "shell_call_output":
+			if toolMeta == nil {
+				continue
+			}
+			message, err := convertBridgedOutputToChat(item, path)
 			if err != nil {
 				return nil, err
 			}
@@ -463,10 +509,19 @@ func convertFilePart(part map[string]any, path string) (map[string]any, error) {
 	return map[string]any{"type": "file", "file": file}, nil
 }
 
-func convertFunctionCall(item map[string]any, path string) (map[string]any, error) {
+func convertFunctionCallWithBridge(item map[string]any, path string, toolMeta *toolbridge.ToolMeta) (map[string]any, error) {
 	name, ok := item["name"].(string)
 	if !ok || name == "" {
 		return nil, fmt.Errorf("%s.name must be a non-empty string", path)
+	}
+	if toolMeta != nil {
+		if ns, _ := item["namespace"].(string); ns != "" {
+			if flat, found := toolMeta.FlatByNamespaceKey[toolbridge.NSKey(ns, name)]; found {
+				name = flat
+			} else {
+				name = toolbridge.SanitizeIdentifier(ns + "__" + name)
+			}
+		}
 	}
 	arguments, ok := item["arguments"].(string)
 	if !ok {
@@ -497,6 +552,97 @@ func convertFunctionCall(item map[string]any, path string) (map[string]any, erro
 			"arguments": arguments,
 		},
 	}, nil
+}
+
+func convertBridgedCallToChat(item map[string]any, itemType, path string, toolMeta *toolbridge.ToolMeta) (map[string]any, error) {
+	callID, _ := item["call_id"].(string)
+	if callID == "" {
+		callID, _ = item["id"].(string)
+	}
+	if callID == "" {
+		return nil, fmt.Errorf("%s.call_id must be a non-empty string", path)
+	}
+	var name string
+	var args string
+	switch itemType {
+	case "custom_tool_call":
+		origName, _ := item["name"].(string)
+		if origName == "" {
+			return nil, fmt.Errorf("%s.name must be a non-empty string", path)
+		}
+		name = origName
+		if ns, _ := item["namespace"].(string); ns != "" {
+			if flat, found := toolMeta.FlatByNamespaceKey[toolbridge.NSKey(ns, origName)]; found {
+				name = flat
+			} else {
+				name = toolbridge.SanitizeIdentifier(ns + "__" + origName)
+			}
+		}
+		toolMeta.WrappedCustomTools[name] = true
+		b, _ := marshalJSONNoEscape(map[string]string{"input": dsStringifyAny(item["input"])})
+		args = string(b)
+	case "apply_patch_call":
+		name = toolbridge.BuiltinApplyPatchFuncName
+		toolMeta.BuiltinApplyPatch = name
+		b, _ := marshalJSONNoEscape(item["operation"])
+		if len(b) == 0 || string(b) == "null" {
+			b = []byte("{}")
+		}
+		args = string(b)
+	case "local_shell_call":
+		name = toolbridge.LocalShellFuncName
+		toolMeta.LocalShellFunc = name
+		actionCopy := dsCloneMap(asMap(item["action"]))
+		delete(actionCopy, "type")
+		b, _ := marshalJSONNoEscape(actionCopy)
+		if len(b) == 0 || string(b) == "null" {
+			b = []byte("{}")
+		}
+		args = string(b)
+	case "shell_call":
+		name = toolbridge.ShellFuncName
+		toolMeta.ShellFunc = name
+		b, _ := marshalJSONNoEscape(item["action"])
+		if len(b) == 0 || string(b) == "null" {
+			b = []byte("{}")
+		}
+		args = string(b)
+	}
+	return map[string]any{
+		"id":   callID,
+		"type": "function",
+		"function": map[string]any{
+			"name":      name,
+			"arguments": args,
+		},
+	}, nil
+}
+
+func convertBridgedOutputToChat(item map[string]any, path string) (map[string]any, error) {
+	callID, _ := item["call_id"].(string)
+	if callID == "" {
+		return nil, fmt.Errorf("%s.call_id must be a non-empty string", path)
+	}
+	var content any = ""
+	if output, exists := item["output"]; exists && output != nil {
+		if converted, err := convertToolOutput(output, path+".output"); err == nil {
+			content = converted
+		} else {
+			content = dsStringifyAny(output)
+		}
+	} else if status, _ := item["status"].(string); status != "" {
+		content = "status: " + status
+	}
+	return map[string]any{
+		"role":         "tool",
+		"tool_call_id": callID,
+		"content":      content,
+	}, nil
+}
+
+func asMap(v any) map[string]any {
+	m, _ := v.(map[string]any)
+	return m
 }
 
 func convertFunctionOutput(item map[string]any, path string) (map[string]any, error) {
@@ -556,7 +702,7 @@ type convertedTools struct {
 	responses []any
 }
 
-func convertTools(value any) (convertedTools, error) {
+func convertToolsWithBridge(value any, toolMeta *toolbridge.ToolMeta) (convertedTools, error) {
 	if value == nil {
 		return convertedTools{chat: []any{}, responses: []any{}}, nil
 	}
@@ -568,6 +714,28 @@ func convertTools(value any) (convertedTools, error) {
 		chat:      make([]any, 0, len(items)),
 		responses: make([]any, 0, len(items)),
 	}
+	seenFuncNames := make(map[string]bool)
+	addChatFunc := func(name, desc string, params map[string]any, strict any) {
+		if name == "" || seenFuncNames[name] {
+			return
+		}
+		seenFuncNames[name] = true
+		def := map[string]any{"name": name}
+		if desc != "" {
+			def["description"] = desc
+		}
+		if params != nil {
+			def["parameters"] = params
+		}
+		if strict != nil {
+			def["strict"] = strict
+		}
+		result.chat = append(result.chat, map[string]any{
+			"type":     "function",
+			"function": def,
+		})
+	}
+
 	for index, raw := range items {
 		tool, ok := object(raw)
 		if !ok {
@@ -577,37 +745,127 @@ func convertTools(value any) (convertedTools, error) {
 		if !ok || toolType == "" {
 			return convertedTools{}, fmt.Errorf("tools[%d].type must be a non-empty string", index)
 		}
-		if toolType != "function" {
-			continue
-		}
-		name, ok := tool["name"].(string)
-		if !ok || name == "" {
-			return convertedTools{}, fmt.Errorf("tools[%d].name must be a non-empty string", index)
-		}
-		if description, exists := tool["description"]; exists && description != nil {
-			if _, ok := description.(string); !ok {
-				return convertedTools{}, fmt.Errorf("tools[%d].description must be a string", index)
+		switch toolType {
+		case "function":
+			name, ok := tool["name"].(string)
+			if !ok || name == "" {
+				return convertedTools{}, fmt.Errorf("tools[%d].name must be a non-empty string", index)
 			}
-		}
-		if parameters, exists := tool["parameters"]; exists && parameters != nil {
-			if _, ok := object(parameters); !ok {
-				return convertedTools{}, fmt.Errorf("tools[%d].parameters must be an object", index)
+			if description, exists := tool["description"]; exists && description != nil {
+				if _, ok := description.(string); !ok {
+					return convertedTools{}, fmt.Errorf("tools[%d].description must be a string", index)
+				}
 			}
-		}
-		if strict, exists := tool["strict"]; exists && strict != nil {
-			if _, ok := strict.(bool); !ok {
-				return convertedTools{}, fmt.Errorf("tools[%d].strict must be a boolean", index)
+			if parameters, exists := tool["parameters"]; exists && parameters != nil {
+				if _, ok := object(parameters); !ok {
+					return convertedTools{}, fmt.Errorf("tools[%d].parameters must be an object", index)
+				}
 			}
+			if strict, exists := tool["strict"]; exists && strict != nil {
+				if _, ok := strict.(bool); !ok {
+					return convertedTools{}, fmt.Errorf("tools[%d].strict must be a boolean", index)
+				}
+			}
+			seenFuncNames[name] = true
+			definition := map[string]any{"name": name}
+			copyFields(tool, definition, "description", "parameters", "strict")
+			result.chat = append(result.chat, map[string]any{
+				"type":     "function",
+				"function": definition,
+			})
+			responseTool := map[string]any{"type": "function", "name": name}
+			copyFields(tool, responseTool, "description", "parameters", "strict")
+			result.responses = append(result.responses, responseTool)
+
+		case "custom":
+			if toolMeta == nil {
+				continue
+			}
+			name, ok := tool["name"].(string)
+			if !ok || name == "" {
+				return convertedTools{}, fmt.Errorf("tools[%d].name must be a non-empty string", index)
+			}
+			toolMeta.WrappedCustomTools[name] = true
+			addChatFunc(name, toolbridge.WrappedCustomDescription(name, tool), toolbridge.WrappedCustomParameters(), nil)
+			result.responses = append(result.responses, dsCloneMap(tool))
+
+		case "apply_patch":
+			if toolMeta == nil {
+				continue
+			}
+			toolMeta.BuiltinApplyPatch = toolbridge.BuiltinApplyPatchFuncName
+			desc, params := toolbridge.BuiltinApplyPatchDefinition()
+			addChatFunc(toolbridge.BuiltinApplyPatchFuncName, desc, params, nil)
+			result.responses = append(result.responses, dsCloneMap(tool))
+
+		case "local_shell":
+			if toolMeta == nil {
+				continue
+			}
+			toolMeta.LocalShellFunc = toolbridge.LocalShellFuncName
+			desc, params := toolbridge.LocalShellDefinition()
+			addChatFunc(toolbridge.LocalShellFuncName, desc, params, nil)
+			result.responses = append(result.responses, dsCloneMap(tool))
+
+		case "shell":
+			if toolMeta == nil {
+				continue
+			}
+			toolMeta.ShellFunc = toolbridge.ShellFuncName
+			desc, params := toolbridge.ShellDefinition()
+			addChatFunc(toolbridge.ShellFuncName, desc, params, nil)
+			result.responses = append(result.responses, dsCloneMap(tool))
+
+		case "namespace":
+			if toolMeta == nil {
+				continue
+			}
+			nsName, _ := tool["name"].(string)
+			nsDesc, _ := tool["description"].(string)
+			innerTools, _ := tool["tools"].([]any)
+			for _, sub := range innerTools {
+				subTool, ok := object(sub)
+				if !ok {
+					continue
+				}
+				subType, _ := subTool["type"].(string)
+				subName, _ := subTool["name"].(string)
+				if subName == "" {
+					continue
+				}
+				flatName := toolbridge.MakeFlatNamespaceName(nsName, subName, seenFuncNames)
+				isCustom := subType == "custom"
+				toolMeta.NamespaceByFlat[flatName] = toolbridge.NamespaceTarget{
+					Namespace: nsName,
+					Name:      subName,
+					IsCustom:  isCustom,
+				}
+				toolMeta.FlatByNamespaceKey[toolbridge.NSKey(nsName, subName)] = flatName
+
+				subClone := dsCloneMap(subTool)
+				subDesc, _ := subClone["description"].(string)
+				if nsName != "" {
+					prefix := fmt.Sprintf("[Namespace: %s]", nsName)
+					if nsDesc != "" {
+						prefix += " " + nsDesc
+					}
+					if subDesc != "" {
+						subClone["description"] = prefix + "\n" + subDesc
+					} else {
+						subClone["description"] = prefix
+					}
+				}
+				if isCustom {
+					toolMeta.WrappedCustomTools[flatName] = true
+					addChatFunc(flatName, toolbridge.WrappedCustomDescription(flatName, subClone), toolbridge.WrappedCustomParameters(), nil)
+				} else {
+					params, _ := object(subClone["parameters"])
+					desc, _ := subClone["description"].(string)
+					addChatFunc(flatName, desc, params, subClone["strict"])
+				}
+			}
+			result.responses = append(result.responses, dsCloneMap(tool))
 		}
-		definition := map[string]any{"name": name}
-		copyFields(tool, definition, "description", "parameters", "strict")
-		result.chat = append(result.chat, map[string]any{
-			"type":     "function",
-			"function": definition,
-		})
-		responseTool := map[string]any{"type": "function", "name": name}
-		copyFields(tool, responseTool, "description", "parameters", "strict")
-		result.responses = append(result.responses, responseTool)
 	}
 	return result, nil
 }
@@ -617,7 +875,7 @@ type convertedChoice struct {
 	responses any
 }
 
-func convertToolChoice(value any, tools convertedTools) (convertedChoice, bool, error) {
+func convertToolChoiceWithBridge(value any, tools convertedTools, toolMeta *toolbridge.ToolMeta) (convertedChoice, bool, error) {
 	if value == nil {
 		return convertedChoice{}, false, nil
 	}
@@ -642,6 +900,48 @@ func convertToolChoice(value any, tools convertedTools) (convertedChoice, bool, 
 	if !ok || choiceType == "" {
 		return convertedChoice{}, false, errors.New("tool_choice.type must be a non-empty string")
 	}
+
+	if toolMeta != nil {
+		switch choiceType {
+		case "custom":
+			name, ok := choice["name"].(string)
+			if !ok || name == "" {
+				return convertedChoice{}, false, errors.New("tool_choice.name must be a non-empty string")
+			}
+			if toolMeta.WrappedCustomTools[name] {
+				return convertedChoice{
+					chat:      map[string]any{"type": "function", "function": map[string]any{"name": name}},
+					responses: map[string]any{"type": "custom", "name": name},
+				}, true, nil
+			}
+			return convertedChoice{}, false, nil
+		case "apply_patch":
+			if toolMeta.BuiltinApplyPatch != "" {
+				return convertedChoice{
+					chat:      map[string]any{"type": "function", "function": map[string]any{"name": toolMeta.BuiltinApplyPatch}},
+					responses: map[string]any{"type": "apply_patch"},
+				}, true, nil
+			}
+			return convertedChoice{}, false, nil
+		case "local_shell":
+			if toolMeta.LocalShellFunc != "" {
+				return convertedChoice{
+					chat:      map[string]any{"type": "function", "function": map[string]any{"name": toolMeta.LocalShellFunc}},
+					responses: map[string]any{"type": "local_shell"},
+				}, true, nil
+			}
+			return convertedChoice{}, false, nil
+		case "shell":
+			if toolMeta.ShellFunc != "" {
+				return convertedChoice{
+					chat:      map[string]any{"type": "function", "function": map[string]any{"name": toolMeta.ShellFunc}},
+					responses: map[string]any{"type": "shell"},
+				}, true, nil
+			}
+			return convertedChoice{}, false, nil
+		}
+	}
+
 	if choiceType != "function" {
 		return convertedChoice{}, false, nil
 	}
@@ -652,10 +952,19 @@ func convertToolChoice(value any, tools convertedTools) (convertedChoice, bool, 
 	if !hasTools {
 		return convertedChoice{}, false, errors.New("tool_choice requires a supported function tool")
 	}
+	chatName := name
+	if toolMeta != nil {
+		if ns, _ := choice["namespace"].(string); ns != "" {
+			if flat, found := toolMeta.FlatByNamespaceKey[toolbridge.NSKey(ns, name)]; found {
+				chatName = flat
+			}
+		}
+	}
 	found := false
-	for _, raw := range tools.responses {
+	for _, raw := range tools.chat {
 		tool, _ := object(raw)
-		if tool["name"] == name {
+		fn, _ := object(tool["function"])
+		if fn["name"] == chatName {
 			found = true
 			break
 		}
@@ -663,12 +972,16 @@ func convertToolChoice(value any, tools convertedTools) (convertedChoice, bool, 
 	if !found {
 		return convertedChoice{}, false, fmt.Errorf("tool_choice names undefined function %q", name)
 	}
+	respChoice := map[string]any{"type": "function", "name": name}
+	if ns, _ := choice["namespace"].(string); ns != "" {
+		respChoice["namespace"] = ns
+	}
 	return convertedChoice{
 		chat: map[string]any{
 			"type":     "function",
-			"function": map[string]any{"name": name},
+			"function": map[string]any{"name": chatName},
 		},
-		responses: map[string]any{"type": "function", "name": name},
+		responses: respChoice,
 	}, true, nil
 }
 

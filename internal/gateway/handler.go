@@ -17,6 +17,9 @@ import (
 )
 
 const (
+	ModeChatCompletions   = "chat_completions"
+	ModeDeepSeekResponses = "deepseek_responses"
+
 	defaultMaxBodySize             = int64(32 << 20)
 	defaultMaxUpstreamBodySize     = int64(32 << 20)
 	defaultMaxConcurrentRequests   = 16
@@ -30,8 +33,9 @@ const (
 var errBodyTooLarge = errors.New("body exceeds configured size limit")
 
 type Config struct {
-	UpstreamURL string
-	MaxBodySize int64
+	UpstreamURL  string
+	UpstreamMode string // "chat_completions" (default) or "deepseek_responses"
+	MaxBodySize  int64
 	// MaxUpstreamBodySize bounds buffered upstream responses and converted
 	// stream state. Native Chat Completions responses are relayed incrementally.
 	MaxUpstreamBodySize    int64
@@ -51,15 +55,23 @@ type Config struct {
 	// error naming unsupported parameters (e.g. "Unsupported parameter(s):
 	// `prompt_cache_key`").
 	RetryUnsupportedParams bool
+	// BridgeTools enables bidirectional tool bridging (custom/apply_patch,
+	// namespace, local_shell, shell) in chat_completions mode.
+	BridgeTools bool
+	// DeepSeek configures deepseek_responses mode.
+	DeepSeek DeepSeekConfig
 }
 
 type Handler struct {
 	upstreamURL             string
+	upstreamMode            string
 	maxBodySize             int64
 	client                  *http.Client
 	logger                  *log.Logger
 	reasoningPassthrough    bool
 	retryUnsupportedParams  bool
+	bridgeTools             bool
+	deepseek                DeepSeekConfig
 	requests                chan struct{}
 	maxUpstreamBodySize     int64
 	downstreamWriteTimeout  time.Duration
@@ -67,6 +79,13 @@ type Handler struct {
 }
 
 func New(config Config) (*Handler, error) {
+	mode := strings.ToLower(strings.TrimSpace(config.UpstreamMode))
+	if mode == "" {
+		mode = ModeChatCompletions
+	}
+	if mode != ModeChatCompletions && mode != ModeDeepSeekResponses {
+		return nil, fmt.Errorf("invalid upstream mode %q", config.UpstreamMode)
+	}
 	parsed, err := url.Parse(config.UpstreamURL)
 	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.User != nil || parsed.Fragment != "" || parsed.ForceQuery {
 		return nil, fmt.Errorf("invalid upstream URL")
@@ -96,13 +115,23 @@ func New(config Config) (*Handler, error) {
 	client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
+	dsCfg := config.DeepSeek
+	if dsCfg.TargetModel == "" {
+		dsCfg.TargetModel = "deepseek-flash"
+	}
+	if dsCfg.ConflictStrategy == "" {
+		dsCfg.ConflictStrategy = "auto"
+	}
 	return &Handler{
 		upstreamURL:             parsed.String(),
+		upstreamMode:            mode,
 		maxBodySize:             config.MaxBodySize,
 		client:                  &client,
 		logger:                  config.Logger,
 		reasoningPassthrough:    config.ReasoningPassthrough,
 		retryUnsupportedParams:  config.RetryUnsupportedParams,
+		bridgeTools:             config.BridgeTools,
+		deepseek:                dsCfg,
 		requests:                make(chan struct{}, config.MaxConcurrentRequests),
 		maxUpstreamBodySize:     config.MaxUpstreamBodySize,
 		downstreamWriteTimeout:  config.DownstreamWriteTimeout,
@@ -121,6 +150,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w = deadline
 	if r.Method == http.MethodGet && path == "/healthz" {
 		w.Header().Set("Content-Type", "application/json")
+		if h.upstreamMode == ModeDeepSeekResponses {
+			sessions, reasonings := h.deepseek.SessionStore.Stats()
+			enc := json.NewEncoder(w)
+			enc.SetEscapeHTML(false)
+			_ = enc.Encode(map[string]any{
+				"status":           "ok",
+				"mode":             h.upstreamMode,
+				"target_model":     h.deepseek.TargetModel,
+				"cached_sessions":  sessions,
+				"cached_reasoning": reasonings,
+			})
+			return
+		}
 		_, _ = io.WriteString(w, `{"status":"ok"}`)
 		return
 	}
@@ -137,13 +179,32 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	recorder := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 
-	switch {
-	case r.Method == http.MethodPost && path == "/v1/responses":
-		h.createResponse(recorder, r)
-	case r.Method == http.MethodPost && path == "/v1/chat/completions":
-		h.proxyChatCompletions(recorder, r)
-	default:
-		writeAPIError(recorder, http.StatusNotFound, "route not found", "invalid_request_error", nil)
+	if h.upstreamMode == ModeDeepSeekResponses {
+		switch {
+		case (path == "/v1/responses" || path == "/responses") && strings.EqualFold(r.Header.Get("Upgrade"), "websocket"):
+			writeAPIError(recorder, http.StatusUpgradeRequired, "WebSocket transport is not enabled on this DeepSeek provider; please fall back to HTTP SSE.", "unsupported_transport", "unsupported_transport")
+		case r.Method == http.MethodPost && (path == "/v1/responses" || path == "/responses"):
+			h.handleDeepSeekResponses(recorder, r)
+		case r.Method == http.MethodPost && (path == "/v1/responses/compact" || path == "/responses/compact"):
+			writeAPIError(recorder, http.StatusNotFound, "Remote /responses/compact is not supported by DeepSeek upstream; please use client-side local compaction.", "unsupported_endpoint", "unsupported_endpoint")
+		case r.Method == http.MethodPost && (path == "/v1/chat/completions" || path == "/chat/completions"):
+			h.handleDeepSeekChatCompletions(recorder, r)
+		case r.Method == http.MethodPost && (path == "/v1/messages" || path == "/messages" || path == "/anthropic/v1/messages"):
+			h.handleDeepSeekMessages(recorder, r)
+		case r.Method == http.MethodGet && (path == "/v1/models" || path == "/models"):
+			h.handleDeepSeekModels(recorder)
+		default:
+			writeAPIError(recorder, http.StatusNotFound, "route not found", "invalid_request_error", nil)
+		}
+	} else {
+		switch {
+		case r.Method == http.MethodPost && path == "/v1/responses":
+			h.createResponse(recorder, r)
+		case r.Method == http.MethodPost && path == "/v1/chat/completions":
+			h.proxyChatCompletions(recorder, r)
+		default:
+			writeAPIError(recorder, http.StatusNotFound, "route not found", "invalid_request_error", nil)
+		}
 	}
 
 	h.logger.Printf("response: %s %s -> %d in %s (%d bytes)", r.Method, logField(r.URL.Path), recorder.status, time.Since(start).Round(time.Millisecond), recorder.bytes)
@@ -241,7 +302,7 @@ func (h *Handler) createResponse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	chatRequest, meta, err := convertRequest(body, h.reasoningPassthrough)
+	chatRequest, meta, err := convertRequestWithOptions(body, h.reasoningPassthrough, h.bridgeTools)
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, err.Error(), "invalid_request_error", nil)
 		return

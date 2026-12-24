@@ -18,6 +18,7 @@ import (
 
 	"github.com/lieyan/responses2chat/internal/config"
 	"github.com/lieyan/responses2chat/internal/gateway"
+	"github.com/lieyan/responses2chat/internal/toolbridge"
 	"github.com/lieyan/responses2chat/internal/updater"
 	"github.com/lieyan/responses2chat/internal/version"
 )
@@ -65,9 +66,35 @@ func main() {
 		}
 	}
 
-	upstream := cfg.UpstreamChatCompletionsURL
-	if upstream == "" {
-		upstream = gateway.ChatCompletionsURL(cfg.UpstreamBaseURL)
+	mode := cfg.EffectiveUpstreamMode()
+	var upstream string
+	var dsCfg gateway.DeepSeekConfig
+	if mode == config.ModeDeepSeekResponses {
+		upstream = gateway.DeepSeekRootURL(cfg.UpstreamBaseURL)
+		var sessStore *toolbridge.SessionStore
+		if cfg.DeepSeek.SessionCache.EnabledOrDefault() {
+			ttl, err := cfg.DeepSeek.SessionCache.TTLDuration()
+			if err != nil {
+				log.Fatalf("config %s: %v", *configPath, err)
+			}
+			sessStore = toolbridge.NewSessionStore(ttl, cfg.DeepSeek.SessionCache.MaxEntriesOrDefault())
+		}
+		dsCfg = gateway.DeepSeekConfig{
+			TargetModel:              cfg.DeepSeek.TargetModelOrDefault(),
+			ModelMap:                 cfg.DeepSeek.ModelMap,
+			RestoreResponseModel:     cfg.DeepSeek.RestoreResponseModelEnabled(),
+			MapWebSearch:             cfg.DeepSeek.MapWebSearchEnabled(),
+			EnableReadURL:            cfg.DeepSeek.EnableReadURLEnabled(),
+			ConflictStrategy:         cfg.DeepSeek.ConflictStrategyOrDefault(),
+			MirrorReasoningToSummary: cfg.DeepSeek.MirrorReasoningToSummary,
+			DefaultReasoningEffort:   cfg.DeepSeek.DefaultReasoningEffort,
+			SessionStore:             sessStore,
+		}
+	} else {
+		upstream = cfg.UpstreamChatCompletionsURL
+		if upstream == "" {
+			upstream = gateway.ChatCompletionsURL(cfg.UpstreamBaseURL)
+		}
 	}
 
 	proxy := http.ProxyFromEnvironment
@@ -82,9 +109,12 @@ func main() {
 	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
 	handler, err := gateway.New(gateway.Config{
 		UpstreamURL:            upstream,
+		UpstreamMode:           mode,
 		MaxBodySize:            32 << 20,
 		ReasoningPassthrough:   cfg.ReasoningPassthrough,
 		RetryUnsupportedParams: cfg.RetryUnsupportedParamsEnabled(),
+		BridgeTools:            cfg.BridgeTools,
+		DeepSeek:               dsCfg,
 		HTTPClient: &http.Client{
 			Transport: &http.Transport{
 				Proxy: proxy,
@@ -121,9 +151,9 @@ func main() {
 		MaxHeaderBytes:    64 << 10,
 	}
 	if proxyURL != nil {
-		log.Printf("responses2chat listening on %s, upstream=%s, proxy=%s", cfg.ListenAddr, config.URLForLog(upstream), config.URLForLog(proxyURL.String()))
+		log.Printf("responses2chat listening on %s, mode=%s, upstream=%s, proxy=%s", cfg.ListenAddr, mode, config.URLForLog(upstream), config.URLForLog(proxyURL.String()))
 	} else {
-		log.Printf("responses2chat listening on %s, upstream=%s", cfg.ListenAddr, config.URLForLog(upstream))
+		log.Printf("responses2chat listening on %s, mode=%s, upstream=%s", cfg.ListenAddr, mode, config.URLForLog(upstream))
 	}
 	if err := serve(server); err != nil {
 		log.Fatal(err)

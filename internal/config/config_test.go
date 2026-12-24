@@ -216,10 +216,13 @@ func TestMigrateAddsMissingSettings(t *testing.T) {
 		t.Fatalf("Migrate: %v", err)
 	}
 	want := map[string]bool{
+		"upstream_mode":                 true,
 		"upstream_chat_completions_url": true,
 		"upstream_proxy_url":            true,
 		"reasoning_passthrough":         true,
 		"retry_unsupported_params":      true,
+		"bridge_tools":                  true,
+		"deepseek":                      true,
 		"update.source":                 true,
 		"update.proxy_base_url":         true,
 		"update.repo":                   true,
@@ -320,5 +323,63 @@ func TestMigrateInvalidJSON(t *testing.T) {
 	}
 	if _, err := Migrate(path); err == nil {
 		t.Fatal("expected error for invalid JSON")
+	}
+}
+
+func TestValidateServerDeepSeekMode(t *testing.T) {
+	valid := Config{
+		UpstreamMode:    ModeDeepSeekResponses,
+		UpstreamBaseURL: "https://api.deepseek.com",
+		DeepSeek: DeepSeek{
+			ConflictStrategy:       ConflictStrategyAuto,
+			DefaultReasoningEffort: "high",
+			SessionCache:           SessionCache{TTL: "30m", MaxEntries: 1024},
+		},
+	}
+	if err := valid.ValidateServer(); err != nil {
+		t.Fatalf("valid deepseek config failed: %v", err)
+	}
+	if !valid.DeepSeek.RestoreResponseModelEnabled() || !valid.DeepSeek.MapWebSearchEnabled() || !valid.DeepSeek.EnableReadURLEnabled() {
+		t.Fatal("deepseek boolean pointers must default to true")
+	}
+	if valid.DeepSeek.TargetModelOrDefault() != "deepseek-flash" {
+		t.Fatalf("default target_model = %q", valid.DeepSeek.TargetModelOrDefault())
+	}
+
+	invalidCases := []struct {
+		name string
+		cfg  Config
+	}{
+		{
+			name: "bad mode",
+			cfg:  Config{UpstreamMode: "unknown", UpstreamBaseURL: "https://api.deepseek.com"},
+		},
+		{
+			name: "missing base url",
+			cfg:  Config{UpstreamMode: ModeDeepSeekResponses},
+		},
+		{
+			name: "bad conflict strategy",
+			cfg:  Config{UpstreamMode: ModeDeepSeekResponses, UpstreamBaseURL: "https://api.deepseek.com", DeepSeek: DeepSeek{ConflictStrategy: "invalid"}},
+		},
+		{
+			name: "bad reasoning effort",
+			cfg:  Config{UpstreamMode: ModeDeepSeekResponses, UpstreamBaseURL: "https://api.deepseek.com", DeepSeek: DeepSeek{DefaultReasoningEffort: "turbo"}},
+		},
+		{
+			name: "bad ttl",
+			cfg:  Config{UpstreamMode: ModeDeepSeekResponses, UpstreamBaseURL: "https://api.deepseek.com", DeepSeek: DeepSeek{SessionCache: SessionCache{TTL: "-5s"}}},
+		},
+		{
+			name: "negative max_entries",
+			cfg:  Config{UpstreamMode: ModeDeepSeekResponses, UpstreamBaseURL: "https://api.deepseek.com", DeepSeek: DeepSeek{SessionCache: SessionCache{MaxEntries: -1}}},
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.cfg.ValidateServer(); err == nil {
+				t.Fatalf("expected validation error for %s", tc.name)
+			}
+		})
 	}
 }

@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/lieyan/responses2chat/internal/toolbridge"
 )
 
 type eventWriter struct {
@@ -63,15 +65,20 @@ type streamMessage struct {
 }
 
 type streamTool struct {
-	chatIndex    int
-	id           string
-	callID       string
-	name         string
-	arguments    strings.Builder
-	emittedBytes int
-	outputIndex  int
-	added        bool
-	modern       bool
+	chatIndex          int
+	id                 string
+	callID             string
+	name               string
+	arguments          strings.Builder
+	emittedBytes       int
+	outputIndex        int
+	added              bool
+	modern             bool
+	bridgeKind         toolbridge.CallKind
+	origName           string
+	namespace          string
+	extractor          *toolbridge.JSONInputExtractor
+	emittedCustomDelta bool
 }
 
 type streamReasoning struct {
@@ -496,17 +503,64 @@ func (s *streamState) emitToolPending(tool *streamTool, finishing bool) error {
 			}
 			tool.callID = newID("call")
 		}
+		if s.meta.toolMeta != nil && s.meta.toolMeta.HasBridges() {
+			tool.bridgeKind, tool.origName, tool.namespace = s.meta.toolMeta.ClassifyFunctionCall(tool.name)
+			if tool.bridgeKind == toolbridge.CallKindWrappedCustom && tool.extractor == nil {
+				tool.extractor = &toolbridge.JSONInputExtractor{}
+			}
+		} else {
+			tool.bridgeKind = toolbridge.CallKindNative
+			tool.origName = tool.name
+		}
+
+		// Structured bridged calls (builtin apply_patch, local_shell, shell) need
+		// complete JSON arguments before emitting output_item.added.
+		if !finishing && (tool.bridgeKind == toolbridge.CallKindBuiltinApplyPatch ||
+			tool.bridgeKind == toolbridge.CallKindLocalShell ||
+			tool.bridgeKind == toolbridge.CallKindShell) {
+			return nil
+		}
+
 		tool.added = true
-		if err := s.writer.event("response.output_item.added", map[string]any{
-			"output_index": tool.outputIndex,
-			"item": map[string]any{
+		var addedItem map[string]any
+		switch tool.bridgeKind {
+		case toolbridge.CallKindWrappedCustom:
+			addedItem = map[string]any{
+				"id":      tool.id,
+				"type":    "custom_tool_call",
+				"status":  "in_progress",
+				"call_id": tool.callID,
+				"name":    tool.origName,
+				"input":   "",
+			}
+			if tool.namespace != "" {
+				addedItem["namespace"] = tool.namespace
+			}
+		case toolbridge.CallKindNamespaceFunc:
+			addedItem = map[string]any{
+				"id":        tool.id,
+				"type":      "function_call",
+				"status":    "in_progress",
+				"call_id":   tool.callID,
+				"name":      tool.origName,
+				"namespace": tool.namespace,
+				"arguments": "",
+			}
+		case toolbridge.CallKindBuiltinApplyPatch, toolbridge.CallKindLocalShell, toolbridge.CallKindShell:
+			addedItem = tool.item(s.meta.toolMeta, "in_progress")
+		default:
+			addedItem = map[string]any{
 				"id":        tool.id,
 				"type":      "function_call",
 				"status":    "in_progress",
 				"call_id":   tool.callID,
 				"name":      tool.name,
 				"arguments": "",
-			},
+			}
+		}
+		if err := s.writer.event("response.output_item.added", map[string]any{
+			"output_index": tool.outputIndex,
+			"item":         addedItem,
 		}); err != nil {
 			return err
 		}
@@ -515,11 +569,26 @@ func (s *streamState) emitToolPending(tool *streamTool, finishing bool) error {
 	if tool.added && tool.emittedBytes < len(arguments) {
 		delta := arguments[tool.emittedBytes:]
 		tool.emittedBytes = len(arguments)
-		return s.writer.event("response.function_call_arguments.delta", map[string]any{
-			"item_id":      tool.id,
-			"output_index": tool.outputIndex,
-			"delta":        delta,
-		})
+		switch tool.bridgeKind {
+		case toolbridge.CallKindWrappedCustom:
+			if extracted := tool.extractor.Feed(delta); extracted != "" {
+				tool.emittedCustomDelta = true
+				return s.writer.event("response.custom_tool_call_input.delta", map[string]any{
+					"item_id":      tool.id,
+					"output_index": tool.outputIndex,
+					"delta":        extracted,
+				})
+			}
+			return nil
+		case toolbridge.CallKindBuiltinApplyPatch, toolbridge.CallKindLocalShell, toolbridge.CallKindShell:
+			return nil
+		default:
+			return s.writer.event("response.function_call_arguments.delta", map[string]any{
+				"item_id":      tool.id,
+				"output_index": tool.outputIndex,
+				"delta":        delta,
+			})
+		}
 	}
 	return nil
 }
@@ -634,17 +703,44 @@ func (s *streamState) finish() error {
 		if !tool.added {
 			continue
 		}
-		if err := s.writer.event("response.function_call_arguments.done", map[string]any{
-			"item_id":      tool.id,
-			"output_index": tool.outputIndex,
-			"arguments":    tool.arguments.String(),
-			"name":         tool.name,
-		}); err != nil {
-			return err
+		switch tool.bridgeKind {
+		case toolbridge.CallKindWrappedCustom:
+			rawInput := toolbridge.ExtractWrappedCustomInput(tool.arguments.String())
+			if !tool.emittedCustomDelta && rawInput != "" {
+				if err := s.writer.event("response.custom_tool_call_input.delta", map[string]any{
+					"item_id":      tool.id,
+					"output_index": tool.outputIndex,
+					"delta":        rawInput,
+				}); err != nil {
+					return err
+				}
+			}
+			if err := s.writer.event("response.custom_tool_call_input.done", map[string]any{
+				"item_id":      tool.id,
+				"output_index": tool.outputIndex,
+				"input":        rawInput,
+			}); err != nil {
+				return err
+			}
+		case toolbridge.CallKindBuiltinApplyPatch, toolbridge.CallKindLocalShell, toolbridge.CallKindShell:
+			// Structured call items do not emit function_call_arguments.done.
+		default:
+			doneName := tool.name
+			if tool.bridgeKind == toolbridge.CallKindNamespaceFunc && tool.origName != "" {
+				doneName = tool.origName
+			}
+			if err := s.writer.event("response.function_call_arguments.done", map[string]any{
+				"item_id":      tool.id,
+				"output_index": tool.outputIndex,
+				"arguments":    tool.arguments.String(),
+				"name":         doneName,
+			}); err != nil {
+				return err
+			}
 		}
 		if err := s.writer.event("response.output_item.done", map[string]any{
 			"output_index": tool.outputIndex,
-			"item":         tool.item(itemStatus),
+			"item":         tool.item(s.meta.toolMeta, itemStatus),
 		}); err != nil {
 			return err
 		}
@@ -724,7 +820,10 @@ func (s *streamState) messageItem(status string) map[string]any {
 	}
 }
 
-func (t *streamTool) item(status string) map[string]any {
+func (t *streamTool) item(toolMeta *toolbridge.ToolMeta, status string) map[string]any {
+	if toolMeta != nil && toolMeta.HasBridges() {
+		return toolMeta.RewriteFunctionCallItem(t.id, t.callID, t.name, t.arguments.String(), status)
+	}
 	return map[string]any{
 		"id":        t.id,
 		"type":      "function_call",
@@ -749,7 +848,7 @@ func (s *streamState) finalOutput(status string) []any {
 	}
 	for _, tool := range s.tools {
 		if tool.added {
-			items = append(items, indexed{tool.outputIndex, tool.item(status)})
+			items = append(items, indexed{tool.outputIndex, tool.item(s.meta.toolMeta, status)})
 		}
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].index < items[j].index })
