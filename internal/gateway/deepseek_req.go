@@ -225,7 +225,7 @@ func transformDeepSeekResponsesRequest(
 		mergedTools := toolbridge.MergeResponsesToolLists(allToolLists...)
 		if effectiveFlags.disableToolSearch || (!effectiveFlags.disableWebSearch && dsToolSliceHasWebSearch(mergedTools)) {
 			if discLists := toolbridge.ExtractDiscoveredToolSearchLists(req["input"]); len(discLists) > 0 {
-				mergedTools = toolbridge.MergeResponsesToolLists(append([][]any{mergedTools}, discLists...)...)
+				mergedTools = toolbridge.MergeDiscoveredToolLists(mergedTools, discLists...)
 			}
 		}
 		effectiveTools = dsExtractOutputMaps(mergedTools)

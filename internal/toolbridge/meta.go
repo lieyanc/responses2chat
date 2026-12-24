@@ -575,10 +575,27 @@ func ExtractDiscoveredToolSearchLists(rawInput any) [][]any {
 //
 // Any reserved default `"functions"` (or empty-named) namespace is unwrapped so
 // its inner function and custom tools become top-level tools. When a later list
-// redeclares an existing tool or singleton, the newer definition replaces the
-// earlier one in-place; when a later list redeclares an existing non-default
-// namespace, its inner tools are merged by tool name.
+// redeclares an existing tool, singleton, or non-default namespace, the newer
+// declaration replaces the earlier one in-place (matching Codex Responses Lite
+// incremental `additional_tools` semantics).
 func MergeResponsesToolLists(lists ...[]any) []any {
+	return mergeResponsesTools(false, lists...)
+}
+
+// MergeDiscoveredToolLists merges discovered `tool_search_output.tools` slices
+// into an active tool list, additively merging sub-tools when a non-default
+// namespace already exists because `tool_search_output` carries only matched
+// sub-tools rather than a full namespace redeclaration.
+func MergeDiscoveredToolLists(base []any, discovered ...[]any) []any {
+	all := make([][]any, 0, 1+len(discovered))
+	if len(base) > 0 {
+		all = append(all, base)
+	}
+	all = append(all, discovered...)
+	return mergeResponsesTools(true, all...)
+}
+
+func mergeResponsesTools(additiveNamespaces bool, lists ...[]any) []any {
 	var merged []any
 	indexByKey := make(map[string]int)
 
@@ -614,12 +631,19 @@ func MergeResponsesToolLists(lists ...[]any) []any {
 
 			key := "ns:" + nsName
 			if idx, exists := indexByKey[key]; exists {
-				existingNS, _ := merged[idx].(map[string]any)
-				if desc, _ := tool["description"].(string); desc != "" {
-					existingNS["description"] = desc
+				if additiveNamespaces {
+					existingNS, _ := merged[idx].(map[string]any)
+					if desc, _ := tool["description"].(string); desc != "" {
+						existingNS["description"] = desc
+					}
+					existingSubs, _ := existingNS["tools"].([]any)
+					existingNS["tools"] = mergeNamespaceSubTools(existingSubs, innerTools)
+				} else {
+					cp := cloneMapShallowRecursive(tool)
+					cp["name"] = nsName
+					cp["tools"] = mergeNamespaceSubTools(nil, innerTools)
+					merged[idx] = cp
 				}
-				existingSubs, _ := existingNS["tools"].([]any)
-				existingNS["tools"] = mergeNamespaceSubTools(existingSubs, innerTools)
 				return
 			}
 			cp := cloneMapShallowRecursive(tool)

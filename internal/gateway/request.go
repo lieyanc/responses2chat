@@ -64,19 +64,20 @@ func convertRequestWithOptions(body []byte, reasoningPassthrough, bridgeTools bo
 				return nil, requestMeta{}, errors.New("tools must be an array")
 			}
 		}
-		allLists := make([][]any, 0, len(addLists)+2)
+		allLists := make([][]any, 0, len(addLists)+1)
 		allLists = append(allLists, addLists...)
-		if discLists := toolbridge.ExtractDiscoveredToolSearchLists(src["input"]); len(discLists) > 0 {
-			allLists = append(allLists, discLists...)
-		}
 		if len(topSlice) > 0 {
 			allLists = append(allLists, topSlice)
 		}
-		rawTools = toolbridge.MergeResponsesToolLists(allLists...)
+		merged := toolbridge.MergeResponsesToolLists(allLists...)
+		if discLists := toolbridge.ExtractDiscoveredToolSearchLists(src["input"]); len(discLists) > 0 {
+			merged = toolbridge.MergeDiscoveredToolLists(merged, discLists...)
+		}
+		rawTools = merged
 	} else if toolMeta != nil {
 		if topSlice, ok := rawTools.([]any); ok && len(topSlice) > 0 {
 			if discLists := toolbridge.ExtractDiscoveredToolSearchLists(src["input"]); len(discLists) > 0 {
-				rawTools = toolbridge.MergeResponsesToolLists(append([][]any{topSlice}, discLists...)...)
+				rawTools = toolbridge.MergeDiscoveredToolLists(topSlice, discLists...)
 			}
 		}
 	}

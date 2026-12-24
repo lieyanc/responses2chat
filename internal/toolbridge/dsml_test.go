@@ -396,8 +396,22 @@ func TestMergeResponsesToolLists_ResponsesLiteIncrementalAndDefaultFunctionsName
 		t.Fatalf("unexpected docs namespace: %+v", docsNS)
 	}
 	docsSubs := docsNS["tools"].([]any)
-	if len(docsSubs) != 2 {
-		t.Fatalf("expected 2 merged subtools in mcp__docs, got %+v", docsSubs)
+	if len(docsSubs) != 1 || docsSubs[0].(map[string]any)["name"] != "get_page" {
+		t.Fatalf("expected incremental additional_tools namespace declaration to replace mcp__docs tools with [get_page], got %+v", docsSubs)
+	}
+	// Discovered tool_search_output merges additively into existing non-default namespaces.
+	withDiscovered := MergeDiscoveredToolLists(merged, []any{
+		map[string]any{
+			"type": "namespace",
+			"name": "mcp__docs",
+			"tools": []any{
+				map[string]any{"type": "function", "name": "search"},
+			},
+		},
+	})
+	discSubs := withDiscovered[2].(map[string]any)["tools"].([]any)
+	if len(discSubs) != 2 {
+		t.Fatalf("expected MergeDiscoveredToolLists to additively merge into mcp__docs, got %+v", discSubs)
 	}
 
 	// Verify default "functions" namespace prefixes resolve to bare top-level tool names.
