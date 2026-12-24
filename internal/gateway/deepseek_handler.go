@@ -58,7 +58,7 @@ func (h *Handler) handleDeepSeekResponses(w http.ResponseWriter, r *http.Request
 		defer cancel()
 	}
 
-	endpoint := DeepSeekRootURL(h.upstreamURL) + "/responses"
+	endpoint := h.deepseekURL + "/responses"
 	sendUpstream := func(payload map[string]any) (*http.Response, error) {
 		encoded, err := encodeJSONLimited(payload, h.maxBodySize)
 		if err != nil {
@@ -76,7 +76,7 @@ func (h *Handler) handleDeepSeekResponses(w http.ResponseWriter, r *http.Request
 		} else {
 			req.Header.Set("Accept", "application/json")
 		}
-		return h.doUpstream(req)
+		return h.doDeepSeekUpstream(req)
 	}
 
 	upstreamResp, err := sendUpstream(tr.payload)
@@ -210,7 +210,7 @@ func (h *Handler) handleDeepSeekChatCompletions(w http.ResponseWriter, r *http.R
 		defer cancel()
 	}
 
-	endpoint := DeepSeekRootURL(h.upstreamURL) + "/v1/chat/completions"
+	endpoint := h.deepseekURL + "/v1/chat/completions"
 	send := func(payload map[string]any) (*http.Response, error) {
 		encoded, err := encodeJSONLimited(payload, h.maxBodySize)
 		if err != nil {
@@ -228,7 +228,7 @@ func (h *Handler) handleDeepSeekChatCompletions(w http.ResponseWriter, r *http.R
 		} else {
 			req.Header.Set("Accept", "application/json")
 		}
-		return h.doUpstream(req)
+		return h.doDeepSeekUpstream(req)
 	}
 
 	resp, err := send(sanitized)
@@ -362,7 +362,7 @@ func (h *Handler) handleDeepSeekMessages(w http.ResponseWriter, r *http.Request)
 		defer cancel()
 	}
 
-	endpoint := DeepSeekRootURL(h.upstreamURL) + "/anthropic/v1/messages"
+	endpoint := h.deepseekURL + "/anthropic/v1/messages"
 	upReq, err := http.NewRequestWithContext(upstreamCtx, http.MethodPost, endpoint, bytes.NewReader(encoded))
 	if err != nil {
 		writeAnthropicAPIError(w, http.StatusInternalServerError, "api_error", "failed to build upstream request")
@@ -388,7 +388,7 @@ func (h *Handler) handleDeepSeekMessages(w http.ResponseWriter, r *http.Request)
 		upReq.Header.Set("Accept", "application/json")
 	}
 
-	resp, err := h.doUpstream(upReq)
+	resp, err := h.doDeepSeekUpstream(upReq)
 	if err != nil {
 		if r.Context().Err() != nil {
 			return

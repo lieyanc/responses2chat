@@ -1,6 +1,6 @@
 {
   "listen_addr": ":8080",
-  "upstream_mode": "chat_completions",
+  "upstream_mode": "dual",
   "upstream_base_url": "",
   "upstream_chat_completions_url": "",
   "upstream_proxy_url": "",
@@ -8,6 +8,9 @@
   "retry_unsupported_params": true,
   "bridge_tools": false,
   "deepseek": {
+    "path_prefix": "/deepseek",
+    "upstream_base_url": "https://api.deepseek.com",
+    "upstream_proxy_url": "",
     "target_model": "deepseek-flash",
     "model_map": {},
     "restore_response_model": true,

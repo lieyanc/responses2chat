@@ -17,8 +17,20 @@ func (upstreamResponseIdleError) Timeout() bool { return true }
 func (upstreamResponseIdleError) Unwrap() error { return context.DeadlineExceeded }
 
 func (h *Handler) doUpstream(request *http.Request) (*http.Response, error) {
+	return h.doUpstreamWithClient(h.client, request)
+}
+
+func (h *Handler) doDeepSeekUpstream(request *http.Request) (*http.Response, error) {
+	client := h.deepseekClient
+	if client == nil {
+		client = h.client
+	}
+	return h.doUpstreamWithClient(client, request)
+}
+
+func (h *Handler) doUpstreamWithClient(client *http.Client, request *http.Request) (*http.Response, error) {
 	ctx, cancel := context.WithCancelCause(request.Context())
-	response, err := h.client.Do(request.WithContext(ctx))
+	response, err := client.Do(request.WithContext(ctx))
 	if err != nil {
 		cancel(err)
 		return nil, err

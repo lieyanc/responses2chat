@@ -31,6 +31,7 @@ var Template []byte
 const DefaultPath = "config.json"
 
 const (
+	ModeDual              = "dual"
 	ModeChatCompletions   = "chat_completions"
 	ModeDeepSeekResponses = "deepseek_responses"
 
@@ -38,9 +39,11 @@ const (
 	ConflictStrategyAlwaysWrap = "always_wrap"
 	ConflictStrategyNeverWrap  = "never_wrap"
 
-	defaultDeepSeekTargetModel = "deepseek-flash"
-	defaultSessionCacheTTL     = 2 * time.Hour
-	defaultSessionMaxEntries   = 4096
+	defaultDeepSeekPathPrefix      = "/deepseek"
+	defaultDeepSeekUpstreamBaseURL = "https://api.deepseek.com"
+	defaultDeepSeekTargetModel     = "deepseek-flash"
+	defaultSessionCacheTTL         = 2 * time.Hour
+	defaultSessionMaxEntries       = 4096
 )
 
 const maxConfigSize = 1 << 20
@@ -85,8 +88,12 @@ func (s SessionCache) MaxEntriesOrDefault() int {
 	return s.MaxEntries
 }
 
-// DeepSeek carries settings used when upstream_mode is "deepseek_responses".
+// DeepSeek carries settings used for the DeepSeek native enhanced mode
+// (mounted at deepseek.path_prefix in "dual" mode, or at root in "deepseek_responses" mode).
 type DeepSeek struct {
+	PathPrefix               string            `json:"path_prefix"`
+	UpstreamBaseURL          string            `json:"upstream_base_url"`
+	UpstreamProxyURL         string            `json:"upstream_proxy_url"`
 	TargetModel              string            `json:"target_model"`
 	ModelMap                 map[string]string `json:"model_map"`
 	RestoreResponseModel     *bool             `json:"restore_response_model"`
@@ -96,6 +103,63 @@ type DeepSeek struct {
 	MirrorReasoningToSummary bool              `json:"mirror_reasoning_to_summary"`
 	DefaultReasoningEffort   string            `json:"default_reasoning_effort"`
 	SessionCache             SessionCache      `json:"session_cache"`
+}
+
+func (d DeepSeek) PathPrefixOrDefault() (string, error) {
+	return NormalizePathPrefix(d.PathPrefix)
+}
+
+func (d DeepSeek) UpstreamBaseURLOrDefault() string {
+	if u := strings.TrimSpace(d.UpstreamBaseURL); u != "" {
+		return u
+	}
+	return defaultDeepSeekUpstreamBaseURL
+}
+
+// ProxyConfig parses deepseek.upstream_proxy_url:
+//   - empty: inherit top-level upstream_proxy_url / environment proxy
+//   - "direct" or "none": force direct connection (bypass top-level proxy and env)
+//   - http/https/socks5/socks5h URL: use a dedicated proxy for DeepSeek upstream
+func (d DeepSeek) ProxyConfig() (proxyURL *url.URL, direct bool, err error) {
+	raw := strings.TrimSpace(d.UpstreamProxyURL)
+	if raw == "" {
+		return nil, false, nil
+	}
+	switch strings.ToLower(raw) {
+	case "direct", "none":
+		return nil, true, nil
+	}
+	u, err := parseProxyURL("deepseek.upstream_proxy_url", raw)
+	return u, false, err
+}
+
+// NormalizePathPrefix validates and normalizes a sub-route prefix (default "/deepseek").
+func NormalizePathPrefix(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return defaultDeepSeekPathPrefix, nil
+	}
+	if !strings.HasPrefix(trimmed, "/") {
+		return "", fmt.Errorf("invalid deepseek.path_prefix %q: must start with /", raw)
+	}
+	trimmed = strings.TrimRight(trimmed, "/")
+	if trimmed == "" {
+		return "", fmt.Errorf("invalid deepseek.path_prefix %q: cannot be root /", raw)
+	}
+	if strings.ContainsAny(trimmed, "?#%\\ \t\r\n") || strings.Contains(trimmed, "//") {
+		return "", fmt.Errorf("invalid deepseek.path_prefix %q: contains forbidden characters or empty segments", raw)
+	}
+	for _, seg := range strings.Split(trimmed[1:], "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", fmt.Errorf("invalid deepseek.path_prefix %q: contains invalid path segment %q", raw, seg)
+		}
+	}
+	firstSeg := "/" + strings.SplitN(trimmed[1:], "/", 2)[0]
+	switch firstSeg {
+	case "/v1", "/healthz", "/responses", "/chat", "/messages", "/anthropic", "/models":
+		return "", fmt.Errorf("invalid deepseek.path_prefix %q: conflicts with reserved route prefix %q", raw, firstSeg)
+	}
+	return trimmed, nil
 }
 
 func (d DeepSeek) TargetModelOrDefault() string {
@@ -149,13 +213,29 @@ type Config struct {
 }
 
 // EffectiveUpstreamMode returns the normalized upstream_mode, defaulting to
-// chat_completions when absent for full backward compatibility.
+// "dual" (single-process chat_completions at root + deepseek_responses at /deepseek)
+// when absent.
 func (c Config) EffectiveUpstreamMode() string {
 	mode := strings.ToLower(strings.TrimSpace(c.UpstreamMode))
 	if mode == "" {
-		return ModeChatCompletions
+		return ModeDual
 	}
 	return mode
+}
+
+// EffectiveDeepSeekUpstreamBaseURL resolves the DeepSeek upstream base URL for
+// the active mode:
+//   - In "dual" mode, always uses deepseek.upstream_base_url (default https://api.deepseek.com)
+//     so top-level upstream_base_url stays dedicated to Chat Completions.
+//   - In "deepseek_responses" mode, prefers top-level upstream_base_url when set
+//     for compatibility with single-mode configs, falling back to deepseek.upstream_base_url.
+func (c Config) EffectiveDeepSeekUpstreamBaseURL() string {
+	if c.EffectiveUpstreamMode() == ModeDeepSeekResponses {
+		if u := strings.TrimSpace(c.UpstreamBaseURL); u != "" {
+			return u
+		}
+	}
+	return c.DeepSeek.UpstreamBaseURLOrDefault()
 }
 
 // RetryUnsupportedParamsEnabled reports the retry_unsupported_params
@@ -181,11 +261,14 @@ func Load(path string) (Config, error) {
 	}
 	cfg.UpstreamMode = strings.ToLower(strings.TrimSpace(cfg.UpstreamMode))
 	if cfg.UpstreamMode == "" {
-		cfg.UpstreamMode = ModeChatCompletions
+		cfg.UpstreamMode = ModeDual
 	}
 	cfg.UpstreamBaseURL = strings.TrimSpace(cfg.UpstreamBaseURL)
 	cfg.UpstreamChatCompletionsURL = strings.TrimSpace(cfg.UpstreamChatCompletionsURL)
 	cfg.UpstreamProxyURL = strings.TrimSpace(cfg.UpstreamProxyURL)
+	cfg.DeepSeek.PathPrefix = strings.TrimSpace(cfg.DeepSeek.PathPrefix)
+	cfg.DeepSeek.UpstreamBaseURL = strings.TrimSpace(cfg.DeepSeek.UpstreamBaseURL)
+	cfg.DeepSeek.UpstreamProxyURL = strings.TrimSpace(cfg.DeepSeek.UpstreamProxyURL)
 	cfg.DeepSeek.TargetModel = strings.TrimSpace(cfg.DeepSeek.TargetModel)
 	cfg.DeepSeek.ConflictStrategy = strings.ToLower(strings.TrimSpace(cfg.DeepSeek.ConflictStrategy))
 	cfg.DeepSeek.DefaultReasoningEffort = strings.ToLower(strings.TrimSpace(cfg.DeepSeek.DefaultReasoningEffort))
@@ -198,15 +281,19 @@ func (c Config) ProxyURL() (*url.URL, error) {
 	if c.UpstreamProxyURL == "" {
 		return nil, nil
 	}
-	parsed, err := url.Parse(c.UpstreamProxyURL)
+	return parseProxyURL("upstream_proxy_url", c.UpstreamProxyURL)
+}
+
+func parseProxyURL(fieldName, raw string) (*url.URL, error) {
+	parsed, err := url.Parse(raw)
 	if err != nil || parsed.Host == "" || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" || (parsed.Path != "" && parsed.Path != "/") {
-		return nil, fmt.Errorf("invalid upstream_proxy_url %q", URLForLog(c.UpstreamProxyURL))
+		return nil, fmt.Errorf("invalid %s %q", fieldName, URLForLog(raw))
 	}
 	switch parsed.Scheme {
 	case "http", "https", "socks5", "socks5h":
 		return parsed, nil
 	default:
-		return nil, fmt.Errorf("upstream_proxy_url %q: scheme must be http, https, socks5 or socks5h", URLForLog(c.UpstreamProxyURL))
+		return nil, fmt.Errorf("%s %q: scheme must be http, https, socks5 or socks5h", fieldName, URLForLog(raw))
 	}
 }
 
@@ -216,6 +303,28 @@ func (c Config) ValidateServer() error {
 		return err
 	}
 	switch c.EffectiveUpstreamMode() {
+	case ModeDual:
+		if c.UpstreamChatCompletionsURL != "" {
+			if err := validateUpstreamURL("upstream_chat_completions_url", c.UpstreamChatCompletionsURL, true); err != nil {
+				return err
+			}
+		} else if c.UpstreamBaseURL != "" {
+			if err := validateUpstreamURL("upstream_base_url", c.UpstreamBaseURL, false); err != nil {
+				return err
+			}
+		}
+		if _, err := c.DeepSeek.PathPrefixOrDefault(); err != nil {
+			return err
+		}
+		if err := validateUpstreamURL("deepseek.upstream_base_url", c.DeepSeek.UpstreamBaseURLOrDefault(), false); err != nil {
+			return err
+		}
+		if _, _, err := c.DeepSeek.ProxyConfig(); err != nil {
+			return err
+		}
+		if err := validateDeepSeekOptions(c.DeepSeek); err != nil {
+			return err
+		}
 	case ModeChatCompletions:
 		if c.UpstreamBaseURL == "" && c.UpstreamChatCompletionsURL == "" {
 			return fmt.Errorf("upstream_base_url or upstream_chat_completions_url is required")
@@ -228,32 +337,49 @@ func (c Config) ValidateServer() error {
 			return err
 		}
 	case ModeDeepSeekResponses:
-		if c.UpstreamBaseURL == "" {
-			return fmt.Errorf("upstream_base_url is required when upstream_mode is %q", ModeDeepSeekResponses)
+		if c.UpstreamBaseURL == "" && strings.TrimSpace(c.DeepSeek.UpstreamBaseURL) == "" {
+			return fmt.Errorf("upstream_base_url or deepseek.upstream_base_url is required when upstream_mode is %q", ModeDeepSeekResponses)
 		}
-		if err := validateUpstreamURL("upstream_base_url", c.UpstreamBaseURL, false); err != nil {
-			return err
-		}
-		switch c.DeepSeek.ConflictStrategyOrDefault() {
-		case ConflictStrategyAuto, ConflictStrategyAlwaysWrap, ConflictStrategyNeverWrap:
-		default:
-			return fmt.Errorf("invalid deepseek.conflict_strategy %q: must be auto, always_wrap or never_wrap", c.DeepSeek.ConflictStrategy)
-		}
-		if eff := c.DeepSeek.DefaultReasoningEffort; eff != "" {
-			switch eff {
-			case "none", "minimal", "low", "medium", "high", "xhigh", "max":
-			default:
-				return fmt.Errorf("invalid deepseek.default_reasoning_effort %q", eff)
+		if c.UpstreamBaseURL != "" {
+			if err := validateUpstreamURL("upstream_base_url", c.UpstreamBaseURL, false); err != nil {
+				return err
 			}
-		}
-		if _, err := c.DeepSeek.SessionCache.TTLDuration(); err != nil {
+		} else if err := validateUpstreamURL("deepseek.upstream_base_url", c.DeepSeek.UpstreamBaseURL, false); err != nil {
 			return err
 		}
-		if c.DeepSeek.SessionCache.MaxEntries < 0 {
-			return fmt.Errorf("invalid deepseek.session_cache.max_entries %d: must be >= 0", c.DeepSeek.SessionCache.MaxEntries)
+		if _, err := c.DeepSeek.PathPrefixOrDefault(); err != nil {
+			return err
+		}
+		if _, _, err := c.DeepSeek.ProxyConfig(); err != nil {
+			return err
+		}
+		if err := validateDeepSeekOptions(c.DeepSeek); err != nil {
+			return err
 		}
 	default:
-		return fmt.Errorf("invalid upstream_mode %q: must be %q or %q", c.UpstreamMode, ModeChatCompletions, ModeDeepSeekResponses)
+		return fmt.Errorf("invalid upstream_mode %q: must be %q, %q or %q", c.UpstreamMode, ModeDual, ModeChatCompletions, ModeDeepSeekResponses)
+	}
+	return nil
+}
+
+func validateDeepSeekOptions(ds DeepSeek) error {
+	switch ds.ConflictStrategyOrDefault() {
+	case ConflictStrategyAuto, ConflictStrategyAlwaysWrap, ConflictStrategyNeverWrap:
+	default:
+		return fmt.Errorf("invalid deepseek.conflict_strategy %q: must be auto, always_wrap or never_wrap", ds.ConflictStrategy)
+	}
+	if eff := ds.DefaultReasoningEffort; eff != "" {
+		switch eff {
+		case "none", "minimal", "low", "medium", "high", "xhigh", "max":
+		default:
+			return fmt.Errorf("invalid deepseek.default_reasoning_effort %q", eff)
+		}
+	}
+	if _, err := ds.SessionCache.TTLDuration(); err != nil {
+		return err
+	}
+	if ds.SessionCache.MaxEntries < 0 {
+		return fmt.Errorf("invalid deepseek.session_cache.max_entries %d: must be >= 0", ds.SessionCache.MaxEntries)
 	}
 	return nil
 }

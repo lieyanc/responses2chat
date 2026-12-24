@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -44,7 +45,7 @@ func main() {
 		if writeErr := config.WriteTemplate(*configPath); writeErr != nil {
 			log.Fatalf("config %s not found and writing the bundled template failed: %v", *configPath, writeErr)
 		}
-		log.Fatalf("first run: wrote config template to %s; set upstream_base_url (or upstream_chat_completions_url) and start again", *configPath)
+		log.Fatalf("first run: wrote config template to %s; set upstream_base_url (for /v1/*) or adjust deepseek settings (for /deepseek/*) and start again", *configPath)
 	case err != nil:
 		// Missing keys only matter cosmetically: Load falls back to the same
 		// defaults, so a read-only config file must not block startup.
@@ -66,80 +67,9 @@ func main() {
 		}
 	}
 
-	mode := cfg.EffectiveUpstreamMode()
-	var upstream string
-	var dsCfg gateway.DeepSeekConfig
-	if mode == config.ModeDeepSeekResponses {
-		upstream = gateway.DeepSeekRootURL(cfg.UpstreamBaseURL)
-		var sessStore *toolbridge.SessionStore
-		if cfg.DeepSeek.SessionCache.EnabledOrDefault() {
-			ttl, err := cfg.DeepSeek.SessionCache.TTLDuration()
-			if err != nil {
-				log.Fatalf("config %s: %v", *configPath, err)
-			}
-			sessStore = toolbridge.NewSessionStore(ttl, cfg.DeepSeek.SessionCache.MaxEntriesOrDefault())
-		}
-		dsCfg = gateway.DeepSeekConfig{
-			TargetModel:              cfg.DeepSeek.TargetModelOrDefault(),
-			ModelMap:                 cfg.DeepSeek.ModelMap,
-			RestoreResponseModel:     cfg.DeepSeek.RestoreResponseModelEnabled(),
-			MapWebSearch:             cfg.DeepSeek.MapWebSearchEnabled(),
-			EnableReadURL:            cfg.DeepSeek.EnableReadURLEnabled(),
-			ConflictStrategy:         cfg.DeepSeek.ConflictStrategyOrDefault(),
-			MirrorReasoningToSummary: cfg.DeepSeek.MirrorReasoningToSummary,
-			DefaultReasoningEffort:   cfg.DeepSeek.DefaultReasoningEffort,
-			SessionStore:             sessStore,
-		}
-	} else {
-		upstream = cfg.UpstreamChatCompletionsURL
-		if upstream == "" {
-			upstream = gateway.ChatCompletionsURL(cfg.UpstreamBaseURL)
-		}
-	}
-
-	proxy := http.ProxyFromEnvironment
-	proxyURL, err := cfg.ProxyURL()
+	handler, startupMsg, err := buildGatewayHandler(cfg, log.Default())
 	if err != nil {
 		log.Fatalf("config %s: %v", *configPath, err)
-	}
-	if proxyURL != nil {
-		proxy = http.ProxyURL(proxyURL)
-	}
-
-	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
-	handler, err := gateway.New(gateway.Config{
-		UpstreamURL:            upstream,
-		UpstreamMode:           mode,
-		MaxBodySize:            32 << 20,
-		ReasoningPassthrough:   cfg.ReasoningPassthrough,
-		RetryUnsupportedParams: cfg.RetryUnsupportedParamsEnabled(),
-		BridgeTools:            cfg.BridgeTools,
-		DeepSeek:               dsCfg,
-		HTTPClient: &http.Client{
-			Transport: &http.Transport{
-				Proxy: proxy,
-				DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-					conn, err := dialer.DialContext(ctx, network, address)
-					if err != nil {
-						return nil, err
-					}
-					return &writeDeadlineConn{Conn: conn, writeTimeout: time.Minute}, nil
-				},
-				ForceAttemptHTTP2:      true,
-				MaxIdleConns:           100,
-				MaxIdleConnsPerHost:    100,
-				MaxConnsPerHost:        128,
-				IdleConnTimeout:        90 * time.Second,
-				TLSHandshakeTimeout:    10 * time.Second,
-				ResponseHeaderTimeout:  5 * time.Minute,
-				ExpectContinueTimeout:  1 * time.Second,
-				MaxResponseHeaderBytes: 64 << 10,
-			},
-		},
-		Logger: log.Default(),
-	})
-	if err != nil {
-		log.Fatal(err)
 	}
 
 	server := &http.Server{
@@ -150,13 +80,141 @@ func main() {
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    64 << 10,
 	}
-	if proxyURL != nil {
-		log.Printf("responses2chat listening on %s, mode=%s, upstream=%s, proxy=%s", cfg.ListenAddr, mode, config.URLForLog(upstream), config.URLForLog(proxyURL.String()))
-	} else {
-		log.Printf("responses2chat listening on %s, mode=%s, upstream=%s", cfg.ListenAddr, mode, config.URLForLog(upstream))
-	}
+	log.Print(startupMsg)
 	if err := serve(server); err != nil {
 		log.Fatal(err)
+	}
+}
+
+func buildGatewayHandler(cfg config.Config, logger *log.Logger) (*gateway.Handler, string, error) {
+	mode := cfg.EffectiveUpstreamMode()
+
+	proxyFunc := http.ProxyFromEnvironment
+	proxyURL, err := cfg.ProxyURL()
+	if err != nil {
+		return nil, "", err
+	}
+	if proxyURL != nil {
+		proxyFunc = http.ProxyURL(proxyURL)
+	}
+	primaryClient := newUpstreamHTTPClient(proxyFunc)
+
+	var chatUpstream string
+	if mode == config.ModeChatCompletions || mode == config.ModeDual {
+		chatUpstream = cfg.UpstreamChatCompletionsURL
+		if chatUpstream == "" && cfg.UpstreamBaseURL != "" {
+			chatUpstream = gateway.ChatCompletionsURL(cfg.UpstreamBaseURL)
+		}
+	}
+
+	var dsCfg gateway.DeepSeekConfig
+	var dsProxyDesc string
+	if mode == config.ModeDual || mode == config.ModeDeepSeekResponses {
+		prefix, err := cfg.DeepSeek.PathPrefixOrDefault()
+		if err != nil {
+			return nil, "", err
+		}
+		var sessStore *toolbridge.SessionStore
+		if cfg.DeepSeek.SessionCache.EnabledOrDefault() {
+			ttl, err := cfg.DeepSeek.SessionCache.TTLDuration()
+			if err != nil {
+				return nil, "", err
+			}
+			sessStore = toolbridge.NewSessionStore(ttl, cfg.DeepSeek.SessionCache.MaxEntriesOrDefault())
+		}
+		dsProxyURL, dsDirect, err := cfg.DeepSeek.ProxyConfig()
+		if err != nil {
+			return nil, "", err
+		}
+		var dsClient *http.Client
+		switch {
+		case dsDirect:
+			dsClient = newUpstreamHTTPClient(nil)
+			dsProxyDesc = "direct"
+		case dsProxyURL != nil:
+			dsClient = newUpstreamHTTPClient(http.ProxyURL(dsProxyURL))
+			dsProxyDesc = config.URLForLog(dsProxyURL.String())
+		}
+		dsCfg = gateway.DeepSeekConfig{
+			UpstreamURL:              gateway.DeepSeekRootURL(cfg.EffectiveDeepSeekUpstreamBaseURL()),
+			PathPrefix:               prefix,
+			HTTPClient:               dsClient,
+			TargetModel:              cfg.DeepSeek.TargetModelOrDefault(),
+			ModelMap:                 cfg.DeepSeek.ModelMap,
+			RestoreResponseModel:     cfg.DeepSeek.RestoreResponseModelEnabled(),
+			MapWebSearch:             cfg.DeepSeek.MapWebSearchEnabled(),
+			EnableReadURL:            cfg.DeepSeek.EnableReadURLEnabled(),
+			ConflictStrategy:         cfg.DeepSeek.ConflictStrategyOrDefault(),
+			MirrorReasoningToSummary: cfg.DeepSeek.MirrorReasoningToSummary,
+			DefaultReasoningEffort:   cfg.DeepSeek.DefaultReasoningEffort,
+			SessionStore:             sessStore,
+		}
+	}
+
+	handler, err := gateway.New(gateway.Config{
+		UpstreamURL:            chatUpstream,
+		UpstreamMode:           mode,
+		MaxBodySize:            32 << 20,
+		ReasoningPassthrough:   cfg.ReasoningPassthrough,
+		RetryUnsupportedParams: cfg.RetryUnsupportedParamsEnabled(),
+		BridgeTools:            cfg.BridgeTools,
+		DeepSeek:               dsCfg,
+		HTTPClient:             primaryClient,
+		Logger:                 logger,
+	})
+	if err != nil {
+		return nil, "", err
+	}
+
+	var parts []string
+	parts = append(parts, fmt.Sprintf("responses2chat listening on %s", cfg.ListenAddr))
+	parts = append(parts, "mode="+mode)
+	switch mode {
+	case config.ModeDual:
+		if chatUpstream != "" {
+			parts = append(parts, "chat_upstream="+config.URLForLog(chatUpstream))
+		} else {
+			parts = append(parts, "chat_upstream=disabled")
+		}
+		parts = append(parts, "deepseek_prefix="+dsCfg.PathPrefix)
+		parts = append(parts, "deepseek_upstream="+config.URLForLog(dsCfg.UpstreamURL))
+	case config.ModeDeepSeekResponses:
+		parts = append(parts, "deepseek_prefix="+dsCfg.PathPrefix)
+		parts = append(parts, "deepseek_upstream="+config.URLForLog(dsCfg.UpstreamURL))
+	default:
+		parts = append(parts, "upstream="+config.URLForLog(chatUpstream))
+	}
+	if proxyURL != nil {
+		parts = append(parts, "proxy="+config.URLForLog(proxyURL.String()))
+	}
+	if dsProxyDesc != "" {
+		parts = append(parts, "deepseek_proxy="+dsProxyDesc)
+	}
+	return handler, strings.Join(parts, ", "), nil
+}
+
+func newUpstreamHTTPClient(proxyFunc func(*http.Request) (*url.URL, error)) *http.Client {
+	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	return &http.Client{
+		Transport: &http.Transport{
+			Proxy: proxyFunc,
+			DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+				conn, err := dialer.DialContext(ctx, network, address)
+				if err != nil {
+					return nil, err
+				}
+				return &writeDeadlineConn{Conn: conn, writeTimeout: time.Minute}, nil
+			},
+			ForceAttemptHTTP2:      true,
+			MaxIdleConns:           100,
+			MaxIdleConnsPerHost:    100,
+			MaxConnsPerHost:        128,
+			IdleConnTimeout:        90 * time.Second,
+			TLSHandshakeTimeout:    10 * time.Second,
+			ResponseHeaderTimeout:  5 * time.Minute,
+			ExpectContinueTimeout:  1 * time.Second,
+			MaxResponseHeaderBytes: 64 << 10,
+		},
 	}
 }
 

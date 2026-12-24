@@ -38,8 +38,17 @@ func TestTemplateIsValidAndExtractable(t *testing.T) {
 	if loaded.ReasoningPassthrough {
 		t.Fatal("template must default reasoning_passthrough to false")
 	}
-	if err := loaded.ValidateServer(); err == nil {
-		t.Fatal("template must not pass server validation before an upstream is set")
+	if loaded.EffectiveUpstreamMode() != ModeDual {
+		t.Fatalf("template upstream_mode = %q, want %q", loaded.EffectiveUpstreamMode(), ModeDual)
+	}
+	if loaded.DeepSeek.PathPrefix != "/deepseek" {
+		t.Fatalf("template deepseek.path_prefix = %q, want /deepseek", loaded.DeepSeek.PathPrefix)
+	}
+	if loaded.DeepSeek.UpstreamBaseURL != "https://api.deepseek.com" {
+		t.Fatalf("template deepseek.upstream_base_url = %q, want https://api.deepseek.com", loaded.DeepSeek.UpstreamBaseURL)
+	}
+	if err := loaded.ValidateServer(); err != nil {
+		t.Fatalf("dual-mode template should be valid out of the box for /deepseek: %v", err)
 	}
 }
 
@@ -374,12 +383,141 @@ func TestValidateServerDeepSeekMode(t *testing.T) {
 			name: "negative max_entries",
 			cfg:  Config{UpstreamMode: ModeDeepSeekResponses, UpstreamBaseURL: "https://api.deepseek.com", DeepSeek: DeepSeek{SessionCache: SessionCache{MaxEntries: -1}}},
 		},
+		{
+			name: "chat_completions missing upstream",
+			cfg:  Config{UpstreamMode: ModeChatCompletions},
+		},
+		{
+			name: "dual bad path prefix no slash",
+			cfg:  Config{UpstreamMode: ModeDual, DeepSeek: DeepSeek{PathPrefix: "deepseek"}},
+		},
+		{
+			name: "dual root path prefix",
+			cfg:  Config{UpstreamMode: ModeDual, DeepSeek: DeepSeek{PathPrefix: "/"}},
+		},
+		{
+			name: "dual reserved path prefix /v1",
+			cfg:  Config{UpstreamMode: ModeDual, DeepSeek: DeepSeek{PathPrefix: "/v1"}},
+		},
+		{
+			name: "dual traversal path prefix",
+			cfg:  Config{UpstreamMode: ModeDual, DeepSeek: DeepSeek{PathPrefix: "/deepseek/../v1"}},
+		},
+		{
+			name: "dual unsafe deepseek upstream",
+			cfg:  Config{UpstreamMode: ModeDual, DeepSeek: DeepSeek{UpstreamBaseURL: "https://user:secret@api.deepseek.com"}},
+		},
+		{
+			name: "dual bad deepseek proxy",
+			cfg:  Config{UpstreamMode: ModeDual, DeepSeek: DeepSeek{UpstreamProxyURL: "ftp://user:secret@127.0.0.1:21"}},
+		},
 	}
 	for _, tc := range invalidCases {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := tc.cfg.ValidateServer(); err == nil {
+			err := tc.cfg.ValidateServer()
+			if err == nil {
 				t.Fatalf("expected validation error for %s", tc.name)
 			}
+			if strings.Contains(err.Error(), "secret") {
+				t.Fatalf("validation error leaked credentials: %v", err)
+			}
 		})
+	}
+}
+
+func TestDualModeDefaultsAndDeepSeekProxy(t *testing.T) {
+	// Default mode when omitted is dual, with /deepseek -> https://api.deepseek.com.
+	cfg := Config{UpstreamBaseURL: "https://chat.example/v1"}
+	if cfg.EffectiveUpstreamMode() != ModeDual {
+		t.Fatalf("default mode = %q, want %q", cfg.EffectiveUpstreamMode(), ModeDual)
+	}
+	if cfg.EffectiveDeepSeekUpstreamBaseURL() != "https://api.deepseek.com" {
+		t.Fatalf("dual deepseek upstream = %q, want https://api.deepseek.com", cfg.EffectiveDeepSeekUpstreamBaseURL())
+	}
+	prefix, err := cfg.DeepSeek.PathPrefixOrDefault()
+	if err != nil || prefix != "/deepseek" {
+		t.Fatalf("default prefix = %q, err = %v", prefix, err)
+	}
+	if err := cfg.ValidateServer(); err != nil {
+		t.Fatalf("dual ValidateServer failed: %v", err)
+	}
+
+	// DeepSeek-only dual config (no top-level chat upstream) is also valid.
+	dsOnly := Config{UpstreamMode: ModeDual}
+	if err := dsOnly.ValidateServer(); err != nil {
+		t.Fatalf("deepseek-only dual config failed: %v", err)
+	}
+
+	// Trailing slash in custom path_prefix is normalized cleanly.
+	customPrefix, err := NormalizePathPrefix("/api/deepseek/")
+	if err != nil || customPrefix != "/api/deepseek" {
+		t.Fatalf("NormalizePathPrefix = %q, err = %v", customPrefix, err)
+	}
+
+	// DeepSeek proxy: empty inherits, "direct"/"none" bypasses, URL uses dedicated proxy.
+	u, direct, err := (DeepSeek{}).ProxyConfig()
+	if err != nil || u != nil || direct {
+		t.Fatalf("empty proxy = (%v, %v, %v)", u, direct, err)
+	}
+	u, direct, err = (DeepSeek{UpstreamProxyURL: "direct"}).ProxyConfig()
+	if err != nil || u != nil || !direct {
+		t.Fatalf("direct proxy = (%v, %v, %v)", u, direct, err)
+	}
+	u, direct, err = (DeepSeek{UpstreamProxyURL: "socks5h://127.0.0.1:1080"}).ProxyConfig()
+	if err != nil || u == nil || direct || u.Host != "127.0.0.1:1080" {
+		t.Fatalf("socks5h proxy = (%v, %v, %v)", u, direct, err)
+	}
+
+	// Single-mode deepseek_responses keeps top-level upstream_base_url precedence over default.
+	legacyDS := Config{
+		UpstreamMode:    ModeDeepSeekResponses,
+		UpstreamBaseURL: "https://mirror.deepseek.example",
+		DeepSeek:        DeepSeek{UpstreamBaseURL: "https://api.deepseek.com"},
+	}
+	if legacyDS.EffectiveDeepSeekUpstreamBaseURL() != "https://mirror.deepseek.example" {
+		t.Fatalf("legacy deepseek_responses upstream = %q", legacyDS.EffectiveDeepSeekUpstreamBaseURL())
+	}
+}
+
+func TestMigrateBackfillsDeepSeekDualFields(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	// Simulate an existing PR#1 config that already has a deepseek object without path_prefix/upstream_base_url.
+	body := `{
+  "listen_addr": ":8080",
+  "upstream_mode": "dual",
+  "upstream_base_url": "https://chat.example/v1",
+  "deepseek": {
+    "target_model": "deepseek-v4-pro"
+  }
+}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	added, err := Migrate(path)
+	if err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	foundPrefix := false
+	foundUpstream := false
+	for _, k := range added {
+		if k == "deepseek.path_prefix" {
+			foundPrefix = true
+		}
+		if k == "deepseek.upstream_base_url" {
+			foundUpstream = true
+		}
+	}
+	if !foundPrefix || !foundUpstream {
+		t.Fatalf("expected deepseek.path_prefix and deepseek.upstream_base_url in added=%v", added)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DeepSeek.TargetModel != "deepseek-v4-pro" {
+		t.Fatalf("existing target_model was overwritten: %q", cfg.DeepSeek.TargetModel)
+	}
+	if cfg.DeepSeek.PathPrefix != "/deepseek" || cfg.DeepSeek.UpstreamBaseURL != "https://api.deepseek.com" {
+		t.Fatalf("backfilled deepseek fields wrong: %+v", cfg.DeepSeek)
 	}
 }

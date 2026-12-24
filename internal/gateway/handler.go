@@ -17,6 +17,7 @@ import (
 )
 
 const (
+	ModeDual              = "dual"
 	ModeChatCompletions   = "chat_completions"
 	ModeDeepSeekResponses = "deepseek_responses"
 
@@ -34,7 +35,7 @@ var errBodyTooLarge = errors.New("body exceeds configured size limit")
 
 type Config struct {
 	UpstreamURL  string
-	UpstreamMode string // "chat_completions" (default) or "deepseek_responses"
+	UpstreamMode string // "dual", "chat_completions" (default when DeepSeek.UpstreamURL is empty), or "deepseek_responses"
 	MaxBodySize  int64
 	// MaxUpstreamBodySize bounds buffered upstream responses and converted
 	// stream state. Native Chat Completions responses are relayed incrementally.
@@ -65,8 +66,11 @@ type Config struct {
 type Handler struct {
 	upstreamURL             string
 	upstreamMode            string
+	deepseekURL             string
+	deepseekPathPrefix      string
 	maxBodySize             int64
 	client                  *http.Client
+	deepseekClient          *http.Client
 	logger                  *log.Logger
 	reasoningPassthrough    bool
 	retryUnsupportedParams  bool
@@ -81,15 +85,62 @@ type Handler struct {
 func New(config Config) (*Handler, error) {
 	mode := strings.ToLower(strings.TrimSpace(config.UpstreamMode))
 	if mode == "" {
-		mode = ModeChatCompletions
+		if strings.TrimSpace(config.DeepSeek.UpstreamURL) != "" {
+			mode = ModeDual
+		} else {
+			mode = ModeChatCompletions
+		}
 	}
-	if mode != ModeChatCompletions && mode != ModeDeepSeekResponses {
+	if mode != ModeDual && mode != ModeChatCompletions && mode != ModeDeepSeekResponses {
 		return nil, fmt.Errorf("invalid upstream mode %q", config.UpstreamMode)
 	}
-	parsed, err := url.Parse(config.UpstreamURL)
-	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.User != nil || parsed.Fragment != "" || parsed.ForceQuery {
-		return nil, fmt.Errorf("invalid upstream URL")
+
+	var chatUpstreamURL string
+	var deepseekRootURL string
+	var deepseekPrefix string
+
+	switch mode {
+	case ModeChatCompletions:
+		parsed, err := validateGatewayURL(config.UpstreamURL, true)
+		if err != nil {
+			return nil, err
+		}
+		chatUpstreamURL = parsed.String()
+	case ModeDeepSeekResponses:
+		rawDS := strings.TrimSpace(config.DeepSeek.UpstreamURL)
+		if rawDS == "" {
+			rawDS = strings.TrimSpace(config.UpstreamURL)
+		}
+		dsParsed, err := validateGatewayURL(rawDS, false)
+		if err != nil {
+			return nil, err
+		}
+		deepseekRootURL = DeepSeekRootURL(dsParsed.String())
+		prefix, err := normalizeGatewayPathPrefix(config.DeepSeek.PathPrefix)
+		if err != nil {
+			return nil, err
+		}
+		deepseekPrefix = prefix
+	case ModeDual:
+		if strings.TrimSpace(config.UpstreamURL) != "" {
+			parsed, err := validateGatewayURL(config.UpstreamURL, true)
+			if err != nil {
+				return nil, err
+			}
+			chatUpstreamURL = parsed.String()
+		}
+		dsParsed, err := validateGatewayURL(config.DeepSeek.UpstreamURL, false)
+		if err != nil {
+			return nil, fmt.Errorf("invalid deepseek upstream URL")
+		}
+		deepseekRootURL = DeepSeekRootURL(dsParsed.String())
+		prefix, err := normalizeGatewayPathPrefix(config.DeepSeek.PathPrefix)
+		if err != nil {
+			return nil, err
+		}
+		deepseekPrefix = prefix
 	}
+
 	if config.MaxBodySize <= 0 {
 		config.MaxBodySize = defaultMaxBodySize
 	}
@@ -115,6 +166,14 @@ func New(config Config) (*Handler, error) {
 	client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
+	dsClient := &client
+	if config.DeepSeek.HTTPClient != nil {
+		dsCopy := *config.DeepSeek.HTTPClient
+		dsCopy.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		dsClient = &dsCopy
+	}
 	dsCfg := config.DeepSeek
 	if dsCfg.TargetModel == "" {
 		dsCfg.TargetModel = "deepseek-flash"
@@ -123,10 +182,13 @@ func New(config Config) (*Handler, error) {
 		dsCfg.ConflictStrategy = "auto"
 	}
 	return &Handler{
-		upstreamURL:             parsed.String(),
+		upstreamURL:             chatUpstreamURL,
 		upstreamMode:            mode,
+		deepseekURL:             deepseekRootURL,
+		deepseekPathPrefix:      deepseekPrefix,
 		maxBodySize:             config.MaxBodySize,
 		client:                  &client,
+		deepseekClient:          dsClient,
 		logger:                  config.Logger,
 		reasoningPassthrough:    config.ReasoningPassthrough,
 		retryUnsupportedParams:  config.RetryUnsupportedParams,
@@ -139,6 +201,52 @@ func New(config Config) (*Handler, error) {
 	}, nil
 }
 
+func validateGatewayURL(raw string, allowQuery bool) (*url.URL, error) {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.User != nil || parsed.Fragment != "" || parsed.ForceQuery || (!allowQuery && parsed.RawQuery != "") {
+		return nil, fmt.Errorf("invalid upstream URL")
+	}
+	return parsed, nil
+}
+
+func normalizeGatewayPathPrefix(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "/deepseek", nil
+	}
+	if !strings.HasPrefix(trimmed, "/") {
+		return "", fmt.Errorf("invalid deepseek path prefix %q: must start with /", raw)
+	}
+	trimmed = strings.TrimRight(trimmed, "/")
+	if trimmed == "" {
+		return "", fmt.Errorf("invalid deepseek path prefix %q: cannot be root /", raw)
+	}
+	if strings.ContainsAny(trimmed, "?#%\\ \t\r\n") || strings.Contains(trimmed, "//") {
+		return "", fmt.Errorf("invalid deepseek path prefix %q: contains forbidden characters or empty segments", raw)
+	}
+	for _, seg := range strings.Split(trimmed[1:], "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", fmt.Errorf("invalid deepseek path prefix %q: contains invalid path segment %q", raw, seg)
+		}
+	}
+	firstSeg := "/" + strings.SplitN(trimmed[1:], "/", 2)[0]
+	switch firstSeg {
+	case "/v1", "/healthz", "/responses", "/chat", "/messages", "/anthropic", "/models":
+		return "", fmt.Errorf("invalid deepseek path prefix %q: conflicts with reserved route prefix %q", raw, firstSeg)
+	}
+	return trimmed, nil
+}
+
+func stripPathPrefix(path, prefix string) (string, bool) {
+	if prefix == "" {
+		return "", false
+	}
+	if strings.HasPrefix(path, prefix+"/") {
+		return path[len(prefix):], true
+	}
+	return "", false
+}
+
 func ChatCompletionsURL(base string) string {
 	return strings.TrimRight(base, "/") + "/chat/completions"
 }
@@ -149,21 +257,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer deadline.finish()
 	w = deadline
 	if r.Method == http.MethodGet && path == "/healthz" {
-		w.Header().Set("Content-Type", "application/json")
-		if h.upstreamMode == ModeDeepSeekResponses {
-			sessions, reasonings := h.deepseek.SessionStore.Stats()
-			enc := json.NewEncoder(w)
-			enc.SetEscapeHTML(false)
-			_ = enc.Encode(map[string]any{
-				"status":           "ok",
-				"mode":             h.upstreamMode,
-				"target_model":     h.deepseek.TargetModel,
-				"cached_sessions":  sessions,
-				"cached_reasoning": reasonings,
-			})
-			return
-		}
-		_, _ = io.WriteString(w, `{"status":"ok"}`)
+		h.writeHealthz(w)
+		return
+	}
+	if r.Method == http.MethodGet && h.deepseekURL != "" && h.deepseekPathPrefix != "" && path == h.deepseekPathPrefix+"/healthz" {
+		h.writeDeepSeekHealthz(w)
 		return
 	}
 
@@ -179,35 +277,119 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	recorder := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 
-	if h.upstreamMode == ModeDeepSeekResponses {
-		switch {
-		case (path == "/v1/responses" || path == "/responses") && strings.EqualFold(r.Header.Get("Upgrade"), "websocket"):
-			writeAPIError(recorder, http.StatusUpgradeRequired, "WebSocket transport is not enabled on this DeepSeek provider; please fall back to HTTP SSE.", "unsupported_transport", "unsupported_transport")
-		case r.Method == http.MethodPost && (path == "/v1/responses" || path == "/responses"):
-			h.handleDeepSeekResponses(recorder, r)
-		case r.Method == http.MethodPost && (path == "/v1/responses/compact" || path == "/responses/compact"):
-			writeAPIError(recorder, http.StatusNotFound, "Remote /responses/compact is not supported by DeepSeek upstream; please use client-side local compaction.", "unsupported_endpoint", "unsupported_endpoint")
-		case r.Method == http.MethodPost && (path == "/v1/chat/completions" || path == "/chat/completions"):
-			h.handleDeepSeekChatCompletions(recorder, r)
-		case r.Method == http.MethodPost && (path == "/v1/messages" || path == "/messages" || path == "/anthropic/v1/messages"):
-			h.handleDeepSeekMessages(recorder, r)
-		case r.Method == http.MethodGet && (path == "/v1/models" || path == "/models"):
-			h.handleDeepSeekModels(recorder)
-		default:
-			writeAPIError(recorder, http.StatusNotFound, "route not found", "invalid_request_error", nil)
+	switch h.upstreamMode {
+	case ModeDual:
+		if subPath, ok := stripPathPrefix(path, h.deepseekPathPrefix); ok {
+			h.serveDeepSeekRoute(recorder, r, subPath)
+		} else {
+			h.serveChatRoute(recorder, r, path)
 		}
-	} else {
-		switch {
-		case r.Method == http.MethodPost && path == "/v1/responses":
-			h.createResponse(recorder, r)
-		case r.Method == http.MethodPost && path == "/v1/chat/completions":
-			h.proxyChatCompletions(recorder, r)
-		default:
-			writeAPIError(recorder, http.StatusNotFound, "route not found", "invalid_request_error", nil)
+	case ModeDeepSeekResponses:
+		if subPath, ok := stripPathPrefix(path, h.deepseekPathPrefix); ok {
+			h.serveDeepSeekRoute(recorder, r, subPath)
+		} else {
+			h.serveDeepSeekRoute(recorder, r, path)
 		}
+	default:
+		h.serveChatRoute(recorder, r, path)
 	}
 
 	h.logger.Printf("response: %s %s -> %d in %s (%d bytes)", r.Method, logField(r.URL.Path), recorder.status, time.Since(start).Round(time.Millisecond), recorder.bytes)
+}
+
+func (h *Handler) writeHealthz(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	switch h.upstreamMode {
+	case ModeDual:
+		sessions, reasonings := h.deepseek.SessionStore.Stats()
+		enc := json.NewEncoder(w)
+		enc.SetEscapeHTML(false)
+		_ = enc.Encode(map[string]any{
+			"status": "ok",
+			"mode":   ModeDual,
+			"chat_completions": map[string]any{
+				"enabled": h.upstreamURL != "",
+			},
+			"deepseek_responses": map[string]any{
+				"enabled":          true,
+				"path_prefix":      h.deepseekPathPrefix,
+				"target_model":     h.deepseek.TargetModel,
+				"cached_sessions":  sessions,
+				"cached_reasoning": reasonings,
+			},
+		})
+	case ModeDeepSeekResponses:
+		sessions, reasonings := h.deepseek.SessionStore.Stats()
+		enc := json.NewEncoder(w)
+		enc.SetEscapeHTML(false)
+		_ = enc.Encode(map[string]any{
+			"status":           "ok",
+			"mode":             h.upstreamMode,
+			"path_prefix":      h.deepseekPathPrefix,
+			"target_model":     h.deepseek.TargetModel,
+			"cached_sessions":  sessions,
+			"cached_reasoning": reasonings,
+		})
+	default:
+		_, _ = io.WriteString(w, `{"status":"ok"}`)
+	}
+}
+
+func (h *Handler) writeDeepSeekHealthz(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	sessions, reasonings := h.deepseek.SessionStore.Stats()
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(map[string]any{
+		"status":           "ok",
+		"mode":             ModeDeepSeekResponses,
+		"path_prefix":      h.deepseekPathPrefix,
+		"target_model":     h.deepseek.TargetModel,
+		"cached_sessions":  sessions,
+		"cached_reasoning": reasonings,
+	})
+}
+
+func (h *Handler) serveDeepSeekRoute(w http.ResponseWriter, r *http.Request, subPath string) {
+	switch {
+	case (subPath == "/v1/responses" || subPath == "/responses") && strings.EqualFold(r.Header.Get("Upgrade"), "websocket"):
+		writeAPIError(w, http.StatusUpgradeRequired, "WebSocket transport is not enabled on this DeepSeek provider; please fall back to HTTP SSE.", "unsupported_transport", "unsupported_transport")
+	case r.Method == http.MethodPost && (subPath == "/v1/responses" || subPath == "/responses"):
+		h.handleDeepSeekResponses(w, r)
+	case r.Method == http.MethodPost && (subPath == "/v1/responses/compact" || subPath == "/responses/compact"):
+		writeAPIError(w, http.StatusNotFound, "Remote /responses/compact is not supported by DeepSeek upstream; please use client-side local compaction.", "unsupported_endpoint", "unsupported_endpoint")
+	case r.Method == http.MethodPost && (subPath == "/v1/chat/completions" || subPath == "/chat/completions"):
+		h.handleDeepSeekChatCompletions(w, r)
+	case r.Method == http.MethodPost && (subPath == "/v1/messages" || subPath == "/messages" || subPath == "/anthropic/v1/messages"):
+		h.handleDeepSeekMessages(w, r)
+	case r.Method == http.MethodGet && (subPath == "/v1/models" || subPath == "/models"):
+		h.handleDeepSeekModels(w)
+	default:
+		writeAPIError(w, http.StatusNotFound, "route not found", "invalid_request_error", nil)
+	}
+}
+
+func (h *Handler) serveChatRoute(w http.ResponseWriter, r *http.Request, path string) {
+	switch {
+	case r.Method == http.MethodPost && path == "/v1/responses":
+		if h.upstreamURL == "" {
+			writeAPIError(w, http.StatusServiceUnavailable,
+				"chat_completions upstream is not configured; set upstream_base_url or upstream_chat_completions_url in config.json (or use "+h.deepseekPathPrefix+"/v1/responses)",
+				"server_error", "upstream_not_configured")
+			return
+		}
+		h.createResponse(w, r)
+	case r.Method == http.MethodPost && path == "/v1/chat/completions":
+		if h.upstreamURL == "" {
+			writeAPIError(w, http.StatusServiceUnavailable,
+				"chat_completions upstream is not configured; set upstream_base_url or upstream_chat_completions_url in config.json (or use "+h.deepseekPathPrefix+"/v1/chat/completions)",
+				"server_error", "upstream_not_configured")
+			return
+		}
+		h.proxyChatCompletions(w, r)
+	default:
+		writeAPIError(w, http.StatusNotFound, "route not found", "invalid_request_error", nil)
+	}
 }
 
 // statusRecorder captures the status code and body size written by the

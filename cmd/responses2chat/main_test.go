@@ -2,10 +2,51 @@ package main
 
 import (
 	"io"
+	"log"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/lieyan/responses2chat/internal/config"
 )
+
+func TestBuildGatewayHandlerDualMode(t *testing.T) {
+	cfg := config.Config{
+		ListenAddr:       ":8080",
+		UpstreamBaseURL:  "https://chat.example/v1",
+		UpstreamProxyURL: "socks5h://user:topsecret@127.0.0.1:1080",
+		DeepSeek: config.DeepSeek{
+			UpstreamProxyURL: "direct",
+		},
+	}
+	handler, startupMsg, err := buildGatewayHandler(cfg, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatalf("buildGatewayHandler failed: %v", err)
+	}
+	if strings.Contains(startupMsg, "topsecret") {
+		t.Fatalf("startup log leaked proxy credentials: %q", startupMsg)
+	}
+	for _, want := range []string{"mode=dual", "deepseek_prefix=/deepseek", "deepseek_upstream=https://api.deepseek.com", "deepseek_proxy=direct"} {
+		if !strings.Contains(startupMsg, want) {
+			t.Fatalf("startup log %q missing %q", startupMsg, want)
+		}
+	}
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"mode":"dual"`) {
+		t.Fatalf("/healthz = %d %s", rec.Code, rec.Body.String())
+	}
+
+	recDS := httptest.NewRecorder()
+	handler.ServeHTTP(recDS, httptest.NewRequest(http.MethodGet, "/deepseek/healthz", nil))
+	if recDS.Code != http.StatusOK || !strings.Contains(recDS.Body.String(), `"path_prefix":"/deepseek"`) {
+		t.Fatalf("/deepseek/healthz = %d %s", recDS.Code, recDS.Body.String())
+	}
+}
 
 func TestWriteDeadlineConnBoundsEachWrite(t *testing.T) {
 	underlying := &deadlineRecordingConn{}

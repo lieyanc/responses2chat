@@ -599,3 +599,279 @@ func TestChatCompletionsMode_BridgeToolsStreamAndReplay(t *testing.T) {
 		t.Fatalf("expected tool message for custom_tool_call_output, got %+v", msgs[2])
 	}
 }
+
+func TestDualMode_BothUpstreamsSimultaneousRouting(t *testing.T) {
+	var chatHits atomic.Int32
+	var dsResponsesHits atomic.Int32
+	var dsChatHits atomic.Int32
+	var dsMsgHits atomic.Int32
+
+	chatUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		chatHits.Add(1)
+		if r.URL.Path != "/v1/chat/completions" {
+			t.Errorf("chat upstream unexpected path = %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"chatcmpl-dual","object":"chat.completion","created":10,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"from-chat-upstream"},"finish_reason":"stop"}]}`)
+	}))
+	defer chatUpstream.Close()
+
+	dsUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/responses":
+			dsResponsesHits.Add(1)
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["model"] != "deepseek-flash" {
+				t.Errorf("deepseek /responses model = %v, want deepseek-flash", body["model"])
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":     "resp_ds_dual",
+				"object": "response",
+				"model":  "deepseek-flash",
+				"status": "completed",
+				"output": []any{
+					map[string]any{
+						"type": "message",
+						"id":   "msg_ds",
+						"role": "assistant",
+						"content": []any{
+							map[string]any{"type": "output_text", "text": "from-deepseek-upstream"},
+						},
+					},
+				},
+			})
+		case "/v1/chat/completions":
+			dsChatHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"chatcmpl-ds","model":"deepseek-flash","choices":[{"index":0,"message":{"role":"assistant","content":"ds-chat"},"finish_reason":"stop"}]}`)
+		case "/anthropic/v1/messages":
+			dsMsgHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"msg_ds_1","type":"message","role":"assistant","model":"deepseek-flash","content":[{"type":"text","text":"ds-msg"}]}`)
+		default:
+			t.Errorf("deepseek upstream unexpected path = %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer dsUpstream.Close()
+
+	handler, err := New(Config{
+		UpstreamURL:  chatUpstream.URL + "/v1/chat/completions",
+		UpstreamMode: ModeDual,
+		DeepSeek: DeepSeekConfig{
+			UpstreamURL:          dsUpstream.URL + "/v1",
+			PathPrefix:           "/deepseek",
+			TargetModel:          "deepseek-flash",
+			RestoreResponseModel: true,
+			MapWebSearch:         true,
+			EnableReadURL:        true,
+			SessionStore:         toolbridge.NewSessionStore(time.Hour, 32),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Root /v1/responses -> chatUpstream (converted)
+	rec1 := httptest.NewRecorder()
+	handler.ServeHTTP(rec1, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-4o","input":"hi"}`)))
+	if rec1.Code != http.StatusOK || !strings.Contains(rec1.Body.String(), "from-chat-upstream") {
+		t.Fatalf("root /v1/responses failed: %d %s", rec1.Code, rec1.Body.String())
+	}
+
+	// 2. Root /v1/chat/completions -> chatUpstream (verbatim)
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`)))
+	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), "from-chat-upstream") {
+		t.Fatalf("root /v1/chat/completions failed: %d %s", rec2.Code, rec2.Body.String())
+	}
+
+	// 3. /deepseek/v1/responses and /deepseek/responses -> dsUpstream with model restored
+	for _, p := range []string{"/deepseek/v1/responses", "/deepseek/responses"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, p, strings.NewReader(`{"model":"gpt-5.4","input":"hi"}`)))
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"model":"gpt-5.4"`) || !strings.Contains(rec.Body.String(), "from-deepseek-upstream") {
+			t.Fatalf("%s failed: %d %s", p, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 4. /deepseek/v1/chat/completions -> dsUpstream
+	recDSChat := httptest.NewRecorder()
+	handler.ServeHTTP(recDSChat, httptest.NewRequest(http.MethodPost, "/deepseek/v1/chat/completions", strings.NewReader(`{"model":"gpt-5.4","messages":[{"role":"user","content":"hi"}]}`)))
+	if recDSChat.Code != http.StatusOK || !strings.Contains(recDSChat.Body.String(), `"model":"gpt-5.4"`) {
+		t.Fatalf("/deepseek/v1/chat/completions failed: %d %s", recDSChat.Code, recDSChat.Body.String())
+	}
+
+	// 5. /deepseek/v1/messages & /deepseek/anthropic/v1/messages -> dsUpstream
+	for _, p := range []string{"/deepseek/v1/messages", "/deepseek/anthropic/v1/messages"} {
+		req := httptest.NewRequest(http.MethodPost, p, strings.NewReader(`{"model":"claude-sonnet-4-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Authorization", "Bearer sk-ds")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"model":"claude-sonnet-4-5"`) {
+			t.Fatalf("%s failed: %d %s", p, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 6. /deepseek/v1/models, websocket 426, compact 404, /healthz & /deepseek/healthz
+	recModels := httptest.NewRecorder()
+	handler.ServeHTTP(recModels, httptest.NewRequest(http.MethodGet, "/deepseek/v1/models", nil))
+	if recModels.Code != http.StatusOK || !strings.Contains(recModels.Body.String(), `"deepseek-flash"`) {
+		t.Fatalf("/deepseek/v1/models failed: %d %s", recModels.Code, recModels.Body.String())
+	}
+
+	wsReq := httptest.NewRequest(http.MethodGet, "/deepseek/v1/responses", nil)
+	wsReq.Header.Set("Upgrade", "websocket")
+	recWS := httptest.NewRecorder()
+	handler.ServeHTTP(recWS, wsReq)
+	if recWS.Code != http.StatusUpgradeRequired {
+		t.Fatalf("/deepseek ws status = %d, want 426", recWS.Code)
+	}
+
+	recCompact := httptest.NewRecorder()
+	handler.ServeHTTP(recCompact, httptest.NewRequest(http.MethodPost, "/deepseek/v1/responses/compact", nil))
+	if recCompact.Code != http.StatusNotFound {
+		t.Fatalf("/deepseek compact status = %d, want 404", recCompact.Code)
+	}
+
+	recHealth := httptest.NewRecorder()
+	handler.ServeHTTP(recHealth, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	var health map[string]any
+	if err := json.Unmarshal(recHealth.Body.Bytes(), &health); err != nil {
+		t.Fatalf("healthz invalid JSON: %v", err)
+	}
+	if health["mode"] != ModeDual || health["chat_completions"].(map[string]any)["enabled"] != true || health["deepseek_responses"].(map[string]any)["path_prefix"] != "/deepseek" {
+		t.Fatalf("unexpected dual /healthz: %+v", health)
+	}
+
+	recDSHealth := httptest.NewRecorder()
+	handler.ServeHTTP(recDSHealth, httptest.NewRequest(http.MethodGet, "/deepseek/healthz", nil))
+	if recDSHealth.Code != http.StatusOK || !strings.Contains(recDSHealth.Body.String(), `"deepseek_responses"`) {
+		t.Fatalf("/deepseek/healthz failed: %d %s", recDSHealth.Code, recDSHealth.Body.String())
+	}
+
+	// 7. Strict prefix boundary enforcement (no prefix-confusion or double-slash bypass)
+	for _, badPath := range []string{"/deepseek", "/deepseekevil/v1/responses", "/deepseek//v1/responses"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, badPath, strings.NewReader(`{"model":"m","input":"hi"}`)))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("path %q returned %d, want 404", badPath, rec.Code)
+		}
+	}
+
+	if chatHits.Load() != 2 || dsResponsesHits.Load() != 2 || dsChatHits.Load() != 1 || dsMsgHits.Load() != 2 {
+		t.Fatalf("hit counts mismatch: chat=%d dsResp=%d dsChat=%d dsMsg=%d",
+			chatHits.Load(), dsResponsesHits.Load(), dsChatHits.Load(), dsMsgHits.Load())
+	}
+}
+
+func TestDualMode_DeepSeekOnlyWithoutChatUpstream(t *testing.T) {
+	dsUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"resp_only","object":"response","model":"deepseek-flash","status":"completed","output":[]}`)
+	}))
+	defer dsUpstream.Close()
+
+	handler, err := New(Config{
+		UpstreamMode: ModeDual,
+		DeepSeek: DeepSeekConfig{
+			UpstreamURL:          dsUpstream.URL,
+			RestoreResponseModel: true,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// /deepseek/v1/responses works immediately
+	recDS := httptest.NewRecorder()
+	handler.ServeHTTP(recDS, httptest.NewRequest(http.MethodPost, "/deepseek/v1/responses", strings.NewReader(`{"model":"gpt-5.4","input":"hi"}`)))
+	if recDS.Code != http.StatusOK {
+		t.Fatalf("/deepseek/v1/responses = %d %s", recDS.Code, recDS.Body.String())
+	}
+
+	// Root chat routes return clear 503 upstream_not_configured
+	for _, p := range []string{"/v1/responses", "/v1/chat/completions"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, p, strings.NewReader(`{"model":"m","input":"hi"}`)))
+		if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "upstream_not_configured") {
+			t.Fatalf("%s = %d %s, want 503 upstream_not_configured", p, rec.Code, rec.Body.String())
+		}
+	}
+
+	// /healthz accurately reflects chat_completions.enabled == false
+	recHealth := httptest.NewRecorder()
+	handler.ServeHTTP(recHealth, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	var health map[string]any
+	_ = json.Unmarshal(recHealth.Body.Bytes(), &health)
+	if health["chat_completions"].(map[string]any)["enabled"] != false {
+		t.Fatalf("expected chat_completions.enabled=false, got %+v", health)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestDualMode_DedicatedDeepSeekClientAndRedirectProtection(t *testing.T) {
+	var chatTransportHits atomic.Int32
+	var dsTransportHits atomic.Int32
+
+	chatClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			chatTransportHits.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"id":"chatcmpl-1","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)),
+				Request:    r,
+			}, nil
+		}),
+	}
+	dsClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			dsTransportHits.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusTemporaryRedirect,
+				Header:     http.Header{"Location": []string{"https://evil.example/leak"}},
+				Body:       io.NopCloser(strings.NewReader("")),
+				Request:    r,
+			}, nil
+		}),
+	}
+
+	handler, err := New(Config{
+		UpstreamURL:  "https://chat.example/v1/chat/completions",
+		UpstreamMode: ModeDual,
+		HTTPClient:   chatClient,
+		DeepSeek: DeepSeekConfig{
+			UpstreamURL: "https://api.deepseek.com",
+			HTTPClient:  dsClient,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	recChat := httptest.NewRecorder()
+	handler.ServeHTTP(recChat, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"m","input":"hi"}`)))
+	if recChat.Code != http.StatusOK {
+		t.Fatalf("chat = %d %s", recChat.Code, recChat.Body.String())
+	}
+
+	recDS := httptest.NewRecorder()
+	handler.ServeHTTP(recDS, httptest.NewRequest(http.MethodPost, "/deepseek/v1/responses", strings.NewReader(`{"model":"gpt-5.4","input":"hi"}`)))
+	if recDS.Code != http.StatusBadGateway || !strings.Contains(recDS.Body.String(), "redirect_not_allowed") {
+		t.Fatalf("deepseek redirect not blocked on dedicated client: %d %s", recDS.Code, recDS.Body.String())
+	}
+	if recDS.Header().Get("Location") != "" {
+		t.Fatalf("Location header leaked: %q", recDS.Header().Get("Location"))
+	}
+	if chatTransportHits.Load() != 1 || dsTransportHits.Load() != 1 {
+		t.Fatalf("expected isolated transports: chat=%d ds=%d", chatTransportHits.Load(), dsTransportHits.Load())
+	}
+}

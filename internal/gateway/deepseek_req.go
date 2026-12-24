@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"strings"
 
 	"github.com/lieyan/responses2chat/internal/toolbridge"
@@ -12,6 +13,9 @@ import (
 
 // DeepSeekConfig controls deepseek_responses mode behavior inside gateway.Handler.
 type DeepSeekConfig struct {
+	UpstreamURL              string       // DeepSeek origin root URL (e.g. https://api.deepseek.com)
+	PathPrefix               string       // Route prefix in dual mode (default "/deepseek")
+	HTTPClient               *http.Client // Optional dedicated client (e.g. direct or separate proxy)
 	TargetModel              string
 	ModelMap                 map[string]string
 	RestoreResponseModel     bool
