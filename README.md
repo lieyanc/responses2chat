@@ -46,11 +46,28 @@ go run ./cmd/responses2chat   # 正式启动
 ```json
 {
   "listen_addr": ":8080",
+  "upstream_mode": "chat_completions",
   "upstream_base_url": "",
   "upstream_chat_completions_url": "",
   "upstream_proxy_url": "",
   "reasoning_passthrough": false,
   "retry_unsupported_params": true,
+  "bridge_tools": false,
+  "deepseek": {
+    "target_model": "deepseek-flash",
+    "model_map": {},
+    "restore_response_model": true,
+    "map_web_search": true,
+    "enable_read_url": true,
+    "conflict_strategy": "auto",
+    "mirror_reasoning_to_summary": false,
+    "default_reasoning_effort": "",
+    "session_cache": {
+      "enabled": true,
+      "ttl": "2h",
+      "max_entries": 4096
+    }
+  },
   "update": {
     "channel": "stable",
     "source": "github",
@@ -60,15 +77,48 @@ go run ./cmd/responses2chat   # 正式启动
 }
 ```
 
-- `upstream_base_url` 与 `upstream_chat_completions_url` 二选一必填；
-  后者非空时优先生效，前者会自动拼接 `/chat/completions`。
-- `upstream_proxy_url` 可选，为上游请求指定代理，支持 `http`、`https`、
-  `socks5`、`socks5h`（如 `http://127.0.0.1:7890`、`socks5://127.0.0.1:1080`）。
+- `upstream_mode` 可选 `"chat_completions"`（默认，兼容既有行为）或 `"deepseek_responses"`（直连 DeepSeek 官方原生 `/responses`、`/v1/chat/completions` 与 `/anthropic/v1/messages`）。
+- `chat_completions` 模式下，`upstream_base_url` 与 `upstream_chat_completions_url` 二选一必填；后者非空时优先生效，前者会自动拼接 `/chat/completions`。
+- `deepseek_responses` 模式下，填写 `upstream_base_url`（如 `https://api.deepseek.com`，末尾带 `/v1` 也会自动归一化），代理会透传 New API 发来的上游 Key 并按协议转发到对应官方端点。
+- `bridge_tools` 默认 `false`。在 `chat_completions` 模式下设为 `true` 时，会将 `custom`（如 `apply_patch`）、内置 `apply_patch`、`local_shell`、`shell` 与 `namespace` 工具无损桥接为 Chat `function`，并在响应/SSE 流中实时还原（含 `response.custom_tool_call_input.delta`）。
+- `upstream_proxy_url` 可选，为上游请求指定代理，支持 `http`、`https`、`socks5`、`socks5h`（如 `http://127.0.0.1:7890`、`socks5://127.0.0.1:1080`）。
   留空时回退到标准代理环境变量（`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`）。
 - `listen_addr` 留空时默认 `:8080`。
 - `retry_unsupported_params` 默认开启。当上游返回 400 且错误信息形如
   ``Validation: Unsupported parameter(s): `prompt_cache_key` `` 时，
   自动从请求中移除被点名的参数并重发一次；设为 `false` 则原样透传该错误。
+
+### DeepSeek 原生增强模式（`upstream_mode: "deepseek_responses"`）
+
+适用于作为 **New API 上游渠道** 承接 Codex CLI 发往 GPT 模型的请求并转发到官方 `deepseek-flash`：
+
+```json
+{
+  "listen_addr": ":8080",
+  "upstream_mode": "deepseek_responses",
+  "upstream_base_url": "https://api.deepseek.com",
+  "deepseek": {
+    "target_model": "deepseek-flash",
+    "restore_response_model": true,
+    "map_web_search": true,
+    "enable_read_url": true,
+    "conflict_strategy": "auto",
+    "session_cache": {
+      "enabled": true,
+      "ttl": "2h",
+      "max_entries": 4096
+    }
+  }
+}
+```
+
+该模式提供：
+
+- **三协议路由**：`POST /v1/responses` → `/responses`、`POST /v1/chat/completions` → `/v1/chat/completions`、`POST /v1/messages` → `/anthropic/v1/messages`（自动桥接 `Authorization: Bearer` 与 `x-api-key` 并补齐 `anthropic-version`）、`GET /v1/models`、`GET /healthz`。WebSocket 升级返回 `426`，`/v1/responses/compact` 返回 `404` 供 Codex 自动回退。
+- **全工具无损保留与双向桥接**：默认保留 DeepSeek 原生 `{"type":"custom","name":"apply_patch"}`；非 `apply_patch` 的 `custom` 工具、`namespace`、`local_shell`、`shell` 与内置 `{"type":"apply_patch"}` 自动无损桥接为 `function`，并在非流式与 SSE 流中实时还原。
+- **联网工具映射与冲突自动重试**：将 `web_search*` 映射为 `deepseek_web_search`（可选附带 `deepseek_read_url`）。当上游因 `deepseek_web_search` 与原生 `custom` / `tool_search` 或 `strict` Schema 冲突返回 `400`/`422` 时，在向客户端输出任何字节前自动将冲突工具切换为无损 `function` 桥接（或放开 `defer_loading` / 去除 `strict`）重试，避免丢能力或报错。
+- **有状态 `previous_response_id` 与多轮 `reasoning` 续传**：开启 `session_cache` 后自动缓存历史与 `instructions`，并在无状态客户端回传 `encrypted_content` 推理项时按 `item.id` 恢复 DeepSeek 原始 `reasoning_text`。
+- **模型名改写与回写**：请求按 `model_map` / `target_model`（默认 `deepseek-flash`）映射，响应与 SSE 流自动回写客户端原始请求的 `model` 名。
 
 服务不会读取任何上游 Key。New API 发给转换层的
 `Authorization`、`x-api-key`、组织/项目头和其他端到端 HTTP 头会原样转发；

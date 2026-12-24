@@ -1,10 +1,27 @@
 {
   "listen_addr": ":8080",
+  "upstream_mode": "chat_completions",
   "upstream_base_url": "",
   "upstream_chat_completions_url": "",
   "upstream_proxy_url": "",
   "reasoning_passthrough": false,
   "retry_unsupported_params": true,
+  "bridge_tools": false,
+  "deepseek": {
+    "target_model": "deepseek-flash",
+    "model_map": {},
+    "restore_response_model": true,
+    "map_web_search": true,
+    "enable_read_url": true,
+    "conflict_strategy": "auto",
+    "mirror_reasoning_to_summary": false,
+    "default_reasoning_effort": "",
+    "session_cache": {
+      "enabled": true,
+      "ttl": "2h",
+      "max_entries": 4096
+    }
+  },
   "update": {
     "channel": "stable",
     "source": "github",

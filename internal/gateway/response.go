@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/lieyan/responses2chat/internal/toolbridge"
 )
 
 func convertResponse(body []byte, meta requestMeta) (map[string]any, error) {
@@ -44,7 +46,7 @@ func convertResponse(body []byte, meta requestMeta) (map[string]any, error) {
 	if status == "incomplete" {
 		itemStatus = "incomplete"
 	}
-	output, toolCalls, err := convertChatMessage(message, choice, itemStatus, meta.reasoning)
+	output, toolCalls, err := convertChatMessage(message, choice, itemStatus, meta.reasoning, meta.toolMeta)
 	if err != nil {
 		return nil, err
 	}
@@ -71,7 +73,7 @@ func convertResponse(body []byte, meta requestMeta) (map[string]any, error) {
 	return response, nil
 }
 
-func convertChatMessage(message, choice map[string]any, itemStatus string, reasoningPassthrough bool) ([]any, int, error) {
+func convertChatMessage(message, choice map[string]any, itemStatus string, reasoningPassthrough bool, toolMeta *toolbridge.ToolMeta) ([]any, int, error) {
 	output := make([]any, 0)
 	if reasoningPassthrough {
 		if text := chatReasoningText(message); text != "" {
@@ -153,7 +155,7 @@ func convertChatMessage(message, choice map[string]any, itemStatus string, reaso
 		if !ok || callID == "" {
 			return nil, 0, fmt.Errorf("upstream message tool_calls[%d].id must be a non-empty string", index)
 		}
-		output = append(output, functionCallOutput(callID, name, arguments, itemStatus))
+		output = append(output, functionCallOutputWithBridge(callID, name, arguments, itemStatus, toolMeta))
 		convertedToolCalls++
 	}
 	if rawLegacy, exists := message["function_call"]; exists && rawLegacy != nil {
@@ -169,7 +171,7 @@ func convertChatMessage(message, choice map[string]any, itemStatus string, reaso
 		if !ok {
 			return nil, 0, errors.New("upstream message function_call.arguments must be a string")
 		}
-		output = append(output, functionCallOutput(newID("call"), name, arguments, itemStatus))
+		output = append(output, functionCallOutputWithBridge(newID("call"), name, arguments, itemStatus, toolMeta))
 		convertedToolCalls++
 	}
 	return output, convertedToolCalls, nil
@@ -205,6 +207,13 @@ func functionCallOutput(callID, name, arguments, status string) map[string]any {
 		"name":      name,
 		"arguments": arguments,
 	}
+}
+
+func functionCallOutputWithBridge(callID, name, arguments, status string, toolMeta *toolbridge.ToolMeta) map[string]any {
+	if toolMeta != nil && toolMeta.HasBridges() {
+		return toolMeta.RewriteFunctionCallItem(newID("fc"), callID, name, arguments, status)
+	}
+	return functionCallOutput(callID, name, arguments, status)
 }
 
 func responseEnvelope(meta requestMeta, id string, created int64, model, status string, output []any, usage any) map[string]any {
