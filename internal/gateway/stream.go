@@ -130,6 +130,9 @@ func convertStream(w http.ResponseWriter, input io.Reader, meta requestMeta, max
 			return fmt.Errorf("invalid upstream SSE JSON: %w", err)
 		}
 		if event == "error" {
+			if upstreamError, ok := object(chunk["error"]); ok {
+				return state.fail(upstreamError)
+			}
 			return state.fail(chunk)
 		}
 		if event != "" && event != "message" {
