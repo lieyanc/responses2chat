@@ -20,12 +20,19 @@ func TestBuildGatewayHandlerDualMode(t *testing.T) {
 		UpstreamProxyURL: "socks5h://user:topsecret@127.0.0.1:1080",
 		DeepSeek: config.DeepSeek{
 			UpstreamProxyURL: "direct",
+			SessionCache: config.SessionCache{
+				MaxMemoryBytes: 8192,
+				MaxHotBytes:    3072,
+				MaxDiskBytes:   new(int64(16384)),
+				DiskDir:        t.TempDir(),
+			},
 		},
 	}
 	handler, startupMsg, err := buildGatewayHandler(cfg, log.New(io.Discard, "", 0))
 	if err != nil {
 		t.Fatalf("buildGatewayHandler failed: %v", err)
 	}
+	defer handler.Close()
 	if strings.Contains(startupMsg, "topsecret") {
 		t.Fatalf("startup log leaked proxy credentials: %q", startupMsg)
 	}
@@ -45,6 +52,13 @@ func TestBuildGatewayHandlerDualMode(t *testing.T) {
 	handler.ServeHTTP(recDS, httptest.NewRequest(http.MethodGet, "/deepseek/healthz", nil))
 	if recDS.Code != http.StatusOK || !strings.Contains(recDS.Body.String(), `"path_prefix":"/deepseek"`) {
 		t.Fatalf("/deepseek/healthz = %d %s", recDS.Code, recDS.Body.String())
+	}
+	for _, rec := range []*httptest.ResponseRecorder{rec, recDS} {
+		for _, limit := range []string{`"max_memory_bytes":8192`, `"max_hot_bytes":3072`, `"max_disk_bytes":16384`} {
+			if !strings.Contains(rec.Body.String(), limit) {
+				t.Fatalf("cache limit %s missing from health: %s", limit, rec.Body.String())
+			}
+		}
 	}
 }
 

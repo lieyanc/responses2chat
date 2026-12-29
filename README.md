@@ -70,7 +70,11 @@ Default `config.json` template:
     "session_cache": {
       "enabled": true,
       "ttl": "2h",
-      "max_entries": 4096
+      "max_entries": 4096,
+      "max_memory_bytes": 134217728,
+      "max_hot_bytes": 0,
+      "max_disk_bytes": 1073741824,
+      "disk_dir": "."
     }
   },
   "update": {
@@ -108,7 +112,38 @@ Default `config.json` template:
 | `conflict_strategy` | `"auto"` | Handling of DeepSeek `400`/`422` conflicts (e.g. `deepseek_web_search` with native `custom` tools, `tool_search`, or `strict` schemas): `"auto"` downgrades and retries pre-stream, `"always_wrap"` pre-wraps `apply_patch` when web search is present, `"never_wrap"` disables retry. |
 | `mirror_reasoning_to_summary` | `false` | Mirrors DeepSeek reasoning output into Responses `summary_text` fields. |
 | `default_reasoning_effort` | `""` | Fallback effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) when omitted by the client. |
-| `session_cache` | `enabled: true`, `ttl: "2h"`, `max_entries: 4096` | Bounded in-memory cache for `previous_response_id` history stitching and multi-turn `reasoning_text` recovery from stateless `encrypted_content` items. |
+| `session_cache` | Enabled, 128 MiB RAM and 1 GiB disk | [Tiered session cache](#tiered-session-cache) for `previous_response_id` and reasoning recovery. |
+
+### Tiered Session Cache
+
+Session snapshots and reasoning items share one memory budget and one disk budget per process. A `previous_response_id` continuation reuses the unchanged prefix of the normalized conversation and unchanged tool metadata. It encodes only the remaining items. Each message has its own block boundaries, so editing one message still allows later identical blocks to be shared. Branches retain their history after earlier response IDs expire or are evicted.
+
+| Tier | Storage | Default behavior |
+| --- | --- | --- |
+| Hot | Uncompressed JSON in RAM | Keep up to 32 MiB of recent data ready for decoding. |
+| Warm | LZ4 in RAM | Use the remaining memory alongside the index. Keep a raw block if compression saves less than 12.5%. |
+| Cold | Zstd Fastest on disk | Compress blocks when doing so saves a slot or page. Small records share 4 KiB pages in 256 B to 2 KiB slots. |
+
+| `deepseek.session_cache` setting | Default | Behavior |
+| --- | --- | --- |
+| `enabled` | `true` | Set to `false` to disable the cache. |
+| `ttl` | `"2h"` | Time since the last save. Expiration runs even while idle. Reads do not extend the lifetime. |
+| `max_entries` | `4096` | Maximum sessions across all tiers. The separate reasoning limit is four times this count. A reasoning ID and its synthetic `encrypted_content` token use one record. |
+| `max_memory_bytes` | `134217728` | Total budget for hot and warm buffers and estimated index overhead, including records on disk. Zero selects the default. |
+| `max_hot_bytes` | `0` | Limit for hot buffers **within** the memory budget. Zero selects one quarter of that budget. Larger values are capped at the total budget. |
+| `max_disk_bytes` | `1073741824` | Maximum spill file size, allocated on demand in 4 KiB pages. Set to `0` for memory only. |
+| `disk_dir` | `"."` | Writable directory relative to the process working directory, or an absolute path. Use a disk-backed volume. A RAM-backed `tmpfs` consumes system memory. |
+
+Near the memory limit, one background worker moves older warm blocks to disk. It selects blocks from the cache without queuing extra copies. At the hard limit, writes may wait for spill I/O or evict the least recently used records. The gateway skips records too large to fit. If it cannot open the spill file, it logs a warning and continues with bounded memory. Read failures count as cache misses.
+
+The temporary file can contain **unencrypted conversation data**. It is unlinked before use on Unix and deleted on close on Windows. Sessions do not survive a restart. Allow additional RAM for concurrent requests, decoded conversations, compression workspaces, responses and the Go runtime. Use a service or container memory limit to bound the whole process.
+
+Check `GET /deepseek/healthz` (or the configured prefix) for `cached_sessions`, `cached_reasoning` and `session_cache`. In dual mode these also appear under `deepseek_responses` at `/healthz`.
+
+- `memory_bytes` includes `hot_bytes`, `warm_bytes` and `index_bytes`. Compare it with `max_memory_bytes`.
+- `disk_bytes` counts live pages. `disk_file_bytes` includes reusable space until the disk tier empties.
+- `shared_bytes`, `lz4_saved_bytes` and `zstd_saved_bytes` estimate current savings in encoded payload bytes, before allocator and page rounding.
+- `reused_items` counts messages linked without re-encoding. `warm_hits` is a subset of `memory_hits`. `async_spills` is a subset of `spills`. Other counters track disk hits, misses, evictions, expirations, rejections and disk errors.
 
 ---
 

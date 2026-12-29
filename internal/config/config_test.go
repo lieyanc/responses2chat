@@ -384,6 +384,18 @@ func TestValidateServerDeepSeekMode(t *testing.T) {
 			cfg:  Config{UpstreamMode: ModeDeepSeekResponses, UpstreamBaseURL: "https://api.deepseek.com", DeepSeek: DeepSeek{SessionCache: SessionCache{MaxEntries: -1}}},
 		},
 		{
+			name: "negative session memory limit",
+			cfg:  Config{DeepSeek: DeepSeek{SessionCache: SessionCache{MaxMemoryBytes: -1}}},
+		},
+		{
+			name: "negative session hot memory limit",
+			cfg:  Config{DeepSeek: DeepSeek{SessionCache: SessionCache{MaxHotBytes: -1}}},
+		},
+		{
+			name: "negative session disk limit",
+			cfg:  Config{DeepSeek: DeepSeek{SessionCache: SessionCache{MaxDiskBytes: new(int64(-1))}}},
+		},
+		{
 			name: "chat_completions missing upstream",
 			cfg:  Config{UpstreamMode: ModeChatCompletions},
 		},
@@ -487,7 +499,8 @@ func TestMigrateBackfillsDeepSeekDualFields(t *testing.T) {
   "upstream_mode": "dual",
   "upstream_base_url": "https://chat.example/v1",
   "deepseek": {
-    "target_model": "deepseek-v4-pro"
+    "target_model": "deepseek-v4-pro",
+    "session_cache": {"ttl": "12h", "max_entries": 128, "max_disk_bytes": 0}
   }
 }`
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
@@ -516,6 +529,10 @@ func TestMigrateBackfillsDeepSeekDualFields(t *testing.T) {
 	}
 	if cfg.DeepSeek.TargetModel != "deepseek-v4-pro" {
 		t.Fatalf("existing target_model was overwritten: %q", cfg.DeepSeek.TargetModel)
+	}
+	cache := cfg.DeepSeek.SessionCache
+	if cache.TTL != "12h" || cache.MaxEntries != 128 || cache.MaxDiskBytesOrDefault() != 0 || cache.MaxMemoryBytes != 128<<20 || cache.DiskDir != "." {
+		t.Fatalf("unexpected migrated cache settings: %+v", cache)
 	}
 	if cfg.DeepSeek.PathPrefix != "/deepseek" || cfg.DeepSeek.UpstreamBaseURL != "https://api.deepseek.com" {
 		t.Fatalf("backfilled deepseek fields wrong: %+v", cfg.DeepSeek)

@@ -297,11 +297,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.logger.Printf("response: %s %s -> %d in %s (%d bytes)", r.Method, logField(r.URL.Path), recorder.status, time.Since(start).Round(time.Millisecond), recorder.bytes)
 }
 
+// Close releases cache resources once the server has drained its requests.
+func (h *Handler) Close() error {
+	return h.deepseek.SessionStore.Close()
+}
+
 func (h *Handler) writeHealthz(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json")
 	switch h.upstreamMode {
 	case ModeDual:
-		sessions, reasonings := h.deepseek.SessionStore.Stats()
+		usage := h.deepseek.SessionStore.Usage()
 		enc := json.NewEncoder(w)
 		enc.SetEscapeHTML(false)
 		_ = enc.Encode(map[string]any{
@@ -314,22 +319,13 @@ func (h *Handler) writeHealthz(w http.ResponseWriter) {
 				"enabled":          true,
 				"path_prefix":      h.deepseekPathPrefix,
 				"target_model":     h.deepseek.TargetModel,
-				"cached_sessions":  sessions,
-				"cached_reasoning": reasonings,
+				"cached_sessions":  usage.Sessions,
+				"cached_reasoning": usage.Reasonings,
+				"session_cache":    usage,
 			},
 		})
 	case ModeDeepSeekResponses:
-		sessions, reasonings := h.deepseek.SessionStore.Stats()
-		enc := json.NewEncoder(w)
-		enc.SetEscapeHTML(false)
-		_ = enc.Encode(map[string]any{
-			"status":           "ok",
-			"mode":             h.upstreamMode,
-			"path_prefix":      h.deepseekPathPrefix,
-			"target_model":     h.deepseek.TargetModel,
-			"cached_sessions":  sessions,
-			"cached_reasoning": reasonings,
-		})
+		h.writeDeepSeekHealthz(w)
 	default:
 		_, _ = io.WriteString(w, `{"status":"ok"}`)
 	}
@@ -337,7 +333,7 @@ func (h *Handler) writeHealthz(w http.ResponseWriter) {
 
 func (h *Handler) writeDeepSeekHealthz(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json")
-	sessions, reasonings := h.deepseek.SessionStore.Stats()
+	usage := h.deepseek.SessionStore.Usage()
 	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false)
 	_ = enc.Encode(map[string]any{
@@ -345,8 +341,9 @@ func (h *Handler) writeDeepSeekHealthz(w http.ResponseWriter) {
 		"mode":             ModeDeepSeekResponses,
 		"path_prefix":      h.deepseekPathPrefix,
 		"target_model":     h.deepseek.TargetModel,
-		"cached_sessions":  sessions,
-		"cached_reasoning": reasonings,
+		"cached_sessions":  usage.Sessions,
+		"cached_reasoning": usage.Reasonings,
+		"session_cache":    usage,
 	})
 }
 

@@ -81,8 +81,12 @@ func main() {
 		MaxHeaderBytes:    64 << 10,
 	}
 	log.Print(startupMsg)
-	if err := serve(server); err != nil {
-		log.Fatal(err)
+	serveErr := serve(server)
+	if err := handler.Close(); err != nil {
+		log.Printf("shutdown: close session cache: %v", err)
+	}
+	if serveErr != nil {
+		log.Fatal(serveErr)
 	}
 }
 
@@ -114,14 +118,6 @@ func buildGatewayHandler(cfg config.Config, logger *log.Logger) (*gateway.Handle
 		if err != nil {
 			return nil, "", err
 		}
-		var sessStore *toolbridge.SessionStore
-		if cfg.DeepSeek.SessionCache.EnabledOrDefault() {
-			ttl, err := cfg.DeepSeek.SessionCache.TTLDuration()
-			if err != nil {
-				return nil, "", err
-			}
-			sessStore = toolbridge.NewSessionStore(ttl, cfg.DeepSeek.SessionCache.MaxEntriesOrDefault())
-		}
 		dsProxyURL, dsDirect, err := cfg.DeepSeek.ProxyConfig()
 		if err != nil {
 			return nil, "", err
@@ -134,6 +130,22 @@ func buildGatewayHandler(cfg config.Config, logger *log.Logger) (*gateway.Handle
 		case dsProxyURL != nil:
 			dsClient = newUpstreamHTTPClient(http.ProxyURL(dsProxyURL))
 			dsProxyDesc = config.URLForLog(dsProxyURL.String())
+		}
+		var sessStore *toolbridge.SessionStore
+		if cache := cfg.DeepSeek.SessionCache; cache.EnabledOrDefault() {
+			ttl, err := cache.TTLDuration()
+			if err != nil {
+				return nil, "", err
+			}
+			sessStore = toolbridge.NewSessionStoreWithOptions(toolbridge.SessionStoreOptions{
+				TTL:            ttl,
+				MaxEntries:     cache.MaxEntriesOrDefault(),
+				MaxMemoryBytes: cache.MaxMemoryBytes,
+				MaxHotBytes:    cache.MaxHotBytes,
+				MaxDiskBytes:   cache.MaxDiskBytesOrDefault(),
+				DiskDir:        cache.DiskDir,
+				Logger:         logger,
+			})
 		}
 		dsCfg = gateway.DeepSeekConfig{
 			UpstreamURL:              gateway.DeepSeekRootURL(cfg.EffectiveDeepSeekUpstreamBaseURL()),
@@ -163,6 +175,7 @@ func buildGatewayHandler(cfg config.Config, logger *log.Logger) (*gateway.Handle
 		Logger:                 logger,
 	})
 	if err != nil {
+		_ = dsCfg.SessionStore.Close()
 		return nil, "", err
 	}
 
@@ -189,6 +202,10 @@ func buildGatewayHandler(cfg config.Config, logger *log.Logger) (*gateway.Handle
 	}
 	if dsProxyDesc != "" {
 		parts = append(parts, "deepseek_proxy="+dsProxyDesc)
+	}
+	if dsCfg.SessionStore != nil {
+		usage := dsCfg.SessionStore.Usage()
+		parts = append(parts, fmt.Sprintf("session_cache_memory_bytes=%d, session_cache_hot_bytes=%d, session_cache_disk_bytes=%d", usage.MaxMemoryBytes, usage.MaxHotBytes, usage.MaxDiskBytes))
 	}
 	return handler, strings.Join(parts, ", "), nil
 }

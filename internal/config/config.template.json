@@ -22,7 +22,11 @@
     "session_cache": {
       "enabled": true,
       "ttl": "2h",
-      "max_entries": 4096
+      "max_entries": 4096,
+      "max_memory_bytes": 134217728,
+      "max_hot_bytes": 0,
+      "max_disk_bytes": 1073741824,
+      "disk_dir": "."
     }
   },
   "update": {

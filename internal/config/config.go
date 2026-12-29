@@ -44,6 +44,7 @@ const (
 	defaultDeepSeekTargetModel     = "deepseek-flash"
 	defaultSessionCacheTTL         = 2 * time.Hour
 	defaultSessionMaxEntries       = 4096
+	defaultSessionMaxDiskBytes     = 1 << 30
 )
 
 const maxConfigSize = 1 << 20
@@ -57,12 +58,16 @@ type Update struct {
 	Repo         string `json:"repo"`
 }
 
-// SessionCache configures bounded in-memory state used in deepseek_responses
-// mode for previous_response_id stitching and reasoning_text continuity.
+// SessionCache shares the memory and disk budgets between response snapshots
+// and reasoning items. An explicit zero disk budget disables spilling.
 type SessionCache struct {
-	Enabled    *bool  `json:"enabled"`
-	TTL        string `json:"ttl"`
-	MaxEntries int    `json:"max_entries"`
+	Enabled        *bool  `json:"enabled"`
+	TTL            string `json:"ttl"`
+	MaxEntries     int    `json:"max_entries"`
+	MaxMemoryBytes int64  `json:"max_memory_bytes"`
+	MaxHotBytes    int64  `json:"max_hot_bytes"`
+	MaxDiskBytes   *int64 `json:"max_disk_bytes"`
+	DiskDir        string `json:"disk_dir"`
 }
 
 func (s SessionCache) EnabledOrDefault() bool {
@@ -86,6 +91,13 @@ func (s SessionCache) MaxEntriesOrDefault() int {
 		return defaultSessionMaxEntries
 	}
 	return s.MaxEntries
+}
+
+func (s SessionCache) MaxDiskBytesOrDefault() int64 {
+	if s.MaxDiskBytes == nil {
+		return defaultSessionMaxDiskBytes
+	}
+	return *s.MaxDiskBytes
 }
 
 // DeepSeek carries settings used for the DeepSeek native enhanced mode
@@ -273,6 +285,7 @@ func Load(path string) (Config, error) {
 	cfg.DeepSeek.ConflictStrategy = strings.ToLower(strings.TrimSpace(cfg.DeepSeek.ConflictStrategy))
 	cfg.DeepSeek.DefaultReasoningEffort = strings.ToLower(strings.TrimSpace(cfg.DeepSeek.DefaultReasoningEffort))
 	cfg.DeepSeek.SessionCache.TTL = strings.TrimSpace(cfg.DeepSeek.SessionCache.TTL)
+	cfg.DeepSeek.SessionCache.DiskDir = strings.TrimSpace(cfg.DeepSeek.SessionCache.DiskDir)
 	return cfg, nil
 }
 
@@ -380,6 +393,15 @@ func validateDeepSeekOptions(ds DeepSeek) error {
 	}
 	if ds.SessionCache.MaxEntries < 0 {
 		return fmt.Errorf("invalid deepseek.session_cache.max_entries %d: must be >= 0", ds.SessionCache.MaxEntries)
+	}
+	if ds.SessionCache.MaxMemoryBytes < 0 {
+		return fmt.Errorf("invalid deepseek.session_cache.max_memory_bytes: must be >= 0")
+	}
+	if ds.SessionCache.MaxHotBytes < 0 {
+		return fmt.Errorf("invalid deepseek.session_cache.max_hot_bytes: must be >= 0")
+	}
+	if ds.SessionCache.MaxDiskBytesOrDefault() < 0 {
+		return fmt.Errorf("invalid deepseek.session_cache.max_disk_bytes: must be >= 0")
 	}
 	return nil
 }
