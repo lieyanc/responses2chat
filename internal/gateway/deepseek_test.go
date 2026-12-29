@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -114,7 +115,13 @@ func TestDeepSeekMode_StatefulPreviousResponseIDAndReasoning(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	// Note: passing upstream.URL + "/v1" verifies DeepSeekRootURL trims trailing /v1!
+	store := toolbridge.NewSessionStoreWithOptions(toolbridge.SessionStoreOptions{
+		MaxMemoryBytes: 8 << 10,
+		MaxDiskBytes:   64 << 10,
+		DiskDir:        t.TempDir(),
+	})
+	defer store.Close()
+	// Passing upstream.URL + "/v1" verifies DeepSeekRootURL trims trailing /v1.
 	handler, err := New(Config{
 		UpstreamURL:  upstream.URL + "/v1",
 		UpstreamMode: ModeDeepSeekResponses,
@@ -124,7 +131,7 @@ func TestDeepSeekMode_StatefulPreviousResponseIDAndReasoning(t *testing.T) {
 			MapWebSearch:         true,
 			EnableReadURL:        true,
 			ConflictStrategy:     "auto",
-			SessionStore:         toolbridge.NewSessionStore(time.Hour, 100),
+			SessionStore:         store,
 		},
 	})
 	if err != nil {
@@ -148,11 +155,17 @@ func TestDeepSeekMode_StatefulPreviousResponseIDAndReasoning(t *testing.T) {
 		return out
 	}
 
+	// Force disk-backed history with a payload that resists LZ4.
+	rng := rand.New(rand.NewPCG(42, 17))
+	text := make([]byte, 12<<10)
+	for i := range text {
+		text[i] = 'a' + byte(rng.IntN(26))
+	}
 	// Turn 1
 	r1 := post(map[string]any{
 		"model":        "gpt-5.3-codex",
 		"instructions": "You are Codex.",
-		"input":        "Patch main.go",
+		"input":        string(text),
 		"store":        false,
 		"include":      []any{"reasoning.encrypted_content"},
 		"reasoning":    map[string]any{"effort": "xhigh", "summary": "auto"},
@@ -179,17 +192,23 @@ func TestDeepSeekMode_StatefulPreviousResponseIDAndReasoning(t *testing.T) {
 	if r2["model"] != "gpt-5.3-codex" || r2["previous_response_id"] != "resp_ds_1" {
 		t.Fatalf("turn2 response = %+v", r2)
 	}
+	if usage := store.Usage(); usage.DiskHits == 0 || usage.Reasonings != 1 || usage.ReusedItems == 0 {
+		t.Fatalf("expected disk continuation and one reasoning record per ID: %+v", usage)
+	}
 	mu.Lock()
 	b2 := turn2Body
 	mu.Unlock()
 	if b2["instructions"] != "You are Codex." {
 		t.Fatalf("turn2 did not inherit instructions: %+v", b2)
 	}
+	if tools, _ := b2["tools"].([]any); len(tools) != 1 || tools[0].(map[string]any)["name"] != "apply_patch" {
+		t.Fatalf("turn2 did not inherit tools: %+v", tools)
+	}
 	if _, hasPrev := b2["previous_response_id"]; hasPrev {
 		t.Fatal("turn2 leaked previous_response_id to stateless upstream")
 	}
 	in2 := b2["input"].([]any)
-	if len(in2) != 4 || in2[1].(map[string]any)["type"] != "reasoning" {
+	if len(in2) != 4 || in2[0].(map[string]any)["content"] != string(text) || in2[1].(map[string]any)["type"] != "reasoning" {
 		t.Fatalf("turn2 stitched input = %+v", in2)
 	}
 

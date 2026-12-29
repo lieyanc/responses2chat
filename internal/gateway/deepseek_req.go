@@ -1,10 +1,12 @@
 package gateway
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"sort"
 	"strings"
@@ -23,6 +25,7 @@ type DeepSeekConfig struct {
 	MapWebSearch             bool
 	EnableReadURL            bool
 	ConflictStrategy         string // "auto", "always_wrap", "never_wrap"
+	DisableDSML              bool
 	MirrorReasoningToSummary bool
 	DefaultReasoningEffort   string
 	SessionStore             *toolbridge.SessionStore
@@ -58,9 +61,9 @@ type dsTransformedRequest struct {
 	originalModel           string
 	targetModel             string
 	originalPrevRespID      string
-	instructions            string
-	normalizedInputs        []map[string]any
-	effectiveTools          []map[string]any
+	originalToolChoice      any
+	session                 toolbridge.SessionSnapshot
+	sessionReuse            toolbridge.SessionReuse
 	toolMeta                *toolbridge.ToolMeta
 	allowedToolNames        map[string]bool
 	toolChoiceNone          bool
@@ -170,18 +173,11 @@ func transformDeepSeekResponsesRequest(
 	rawToolChoice := dsSummarizeToolChoice(rawReq["tool_choice"])
 	rawTopKeys := dsSummarizeTopKeys(rawReq)
 
+	// Rebuild the current mappings from the merged declarations. Copying the
+	// previous turn's reverse map would keep removed tools callable via DSML.
 	meta := toolbridge.NewToolMeta()
+	meta.DisableDSML = cfg.DisableDSML
 	allowedToolNames := make(map[string]bool)
-	if prevSnap != nil {
-		if prevSnap.ToolMeta != nil {
-			meta = prevSnap.ToolMeta.Clone()
-		}
-		for name, ok := range prevSnap.AllowedToolNames {
-			if ok {
-				allowedToolNames[name] = true
-			}
-		}
-	}
 
 	targetModel := cfg.resolveTargetModel(origModel)
 	req["model"] = targetModel
@@ -207,41 +203,68 @@ func transformDeepSeekResponsesRequest(
 	dsNormalizeReasoningParam(req, cfg.DefaultReasoningEffort)
 	dsNormalizeTextParam(req)
 
-	var effectiveTools []map[string]any
-	var priorToolList []any
-	if prevSnap != nil && len(prevSnap.EffectiveTools) > 0 {
-		priorToolList = dsAnySliceFromMaps(prevSnap.EffectiveTools)
+	combined := dsCombineInput(req["input"], prevSnap)
+	var prior []any
+	if prevSnap != nil {
+		prior = dsAnySliceFromMaps(prevSnap.EffectiveTools)
 	}
-	topToolList, _ := req["tools"].([]any)
-	if len(priorToolList) > 0 || len(addLists) > 0 || len(topToolList) > 0 {
-		allToolLists := make([][]any, 0, 2+len(addLists))
-		if len(priorToolList) > 0 {
-			allToolLists = append(allToolLists, priorToolList)
+	top, ok := req["tools"].([]any)
+	if req["tools"] != nil && !ok {
+		return nil, errors.New("tools must be an array")
+	}
+	lists := append([][]any{prior}, addLists...)
+	declared := toolbridge.MergeResponsesToolLists(append(lists, top)...)
+	discoveries := activeDiscoveries(combined)
+	merged := declared
+	if len(discoveries) > 0 {
+		merged = toolbridge.MergeDiscoveredToolLists(declared, discoveries...)
+	}
+
+	// Decide once for definitions, search history, deferred loading and retry.
+	hasWeb := !effectiveFlags.disableWebSearch && dsToolSliceHasWebSearch(merged)
+	choice, _ := object(req["tool_choice"])
+	if hasWeb && cfg.ConflictStrategy == "always_wrap" {
+		effectiveFlags.wrapApplyPatch = true
+	}
+	if hasWeb || choice["type"] == "allowed_tools" || !dsToolsHasClientToolSearch(merged) || reservedFunctionNames(merged)["tool_search"] {
+		effectiveFlags.disableToolSearch = true
+	}
+
+	// Assign aliases to declared and discovered tools together, before replay.
+	// Keep original declarations in the session. The current choice only
+	// restricts this request.
+	effectiveTools := dsExtractOutputMaps(declared)
+	wireTools, toolStats := dsTransformToolSlice(merged, meta, allowedToolNames, cfg, effectiveFlags, isV4Pro, logger)
+	var searchDefinitions map[toolSelector]map[string]any
+	if meta.NativeToolSearch && len(discoveries) > 0 {
+		explicit := make(map[toolSelector]bool)
+		for _, key := range definitionSelectors(declared) {
+			explicit[key] = true
 		}
-		allToolLists = append(allToolLists, addLists...)
-		if len(topToolList) > 0 {
-			allToolLists = append(allToolLists, topToolList)
-		}
-		mergedTools := toolbridge.MergeResponsesToolLists(allToolLists...)
-		if effectiveFlags.disableToolSearch || (!effectiveFlags.disableWebSearch && dsToolSliceHasWebSearch(mergedTools)) {
-			if discLists := toolbridge.ExtractDiscoveredToolSearchLists(req["input"]); len(discLists) > 0 {
-				mergedTools = toolbridge.MergeDiscoveredToolLists(mergedTools, discLists...)
+		searchDefinitions = make(map[toolSelector]map[string]any)
+		base := wireTools[:0]
+		for _, raw := range wireTools {
+			tool, _ := object(raw)
+			key := upstreamSelector(tool, meta)
+			searchDefinitions[key] = tool
+			if explicit[key] || tool["type"] == "deepseek_read_url" {
+				base = append(base, tool)
 			}
 		}
-		effectiveTools = dsExtractOutputMaps(mergedTools)
-		if len(mergedTools) > 0 {
-			req["tools"] = mergedTools
-		} else {
-			delete(req, "tools")
-		}
+		wireTools = base
 	}
-
-	toolStats := dsTransformTools(req, meta, allowedToolNames, cfg, effectiveFlags, isV4Pro, logger)
-	toolChoiceNone := dsTransformToolChoice(req, meta)
-
-	normInputs, hasImages := dsTransformInput(req, prevSnap, cfg.SessionStore, meta, allowedToolNames, cfg, effectiveFlags, isV4Pro, toolStats.hasNativeCustom, logger)
+	if len(wireTools) > 0 {
+		req["tools"] = wireTools
+	} else {
+		delete(req, "tools")
+	}
+	normInputs, hasImages := dsTransformInput(req, combined, prevSnap, cfg.SessionStore, meta, effectiveFlags, isV4Pro, toolStats.hasNativeCustom)
+	toolChoiceNone, err := dsTransformToolChoice(req, meta, allowedToolNames, searchDefinitions)
+	if err != nil {
+		return nil, err
+	}
 	if len(normInputs) > 0 {
-		req["input"] = dsAnySliceFromMaps(normInputs)
+		req["input"] = dsWireInputs(normInputs, meta, searchDefinitions)
 	} else if instructions == "" {
 		req["input"] = ""
 	} else {
@@ -255,14 +278,21 @@ func transformDeepSeekResponsesRequest(
 	sentToolCount, sentToolSum := dsSummarizeTools(req["tools"])
 	sentToolChoice := dsSummarizeToolChoice(req["tool_choice"])
 
+	session := toolbridge.SessionSnapshot{
+		Instructions:     instructions,
+		HistoryItems:     normInputs,
+		EffectiveTools:   effectiveTools,
+		ToolMeta:         meta,
+		AllowedToolNames: allowedToolNames,
+	}
 	return &dsTransformedRequest{
 		payload:                 req,
 		originalModel:           origModel,
 		targetModel:             targetModel,
 		originalPrevRespID:      origPrevID,
-		instructions:            instructions,
-		normalizedInputs:        normInputs,
-		effectiveTools:          effectiveTools,
+		originalToolChoice:      rawReq["tool_choice"],
+		session:                 session,
+		sessionReuse:            prevSnap.ReuseFor(&session),
 		toolMeta:                meta,
 		allowedToolNames:        allowedToolNames,
 		toolChoiceNone:          toolChoiceNone,
@@ -392,38 +422,6 @@ func dsToolsHasClientToolSearch(rawTools []any) bool {
 	return false
 }
 
-func dsTransformTools(
-	req map[string]any,
-	meta *toolbridge.ToolMeta,
-	allowedToolNames map[string]bool,
-	cfg DeepSeekConfig,
-	flags dsTransformFlags,
-	isV4Pro bool,
-	logger *log.Logger,
-) dsToolStats {
-	rawTools, ok := req["tools"].([]any)
-	if !ok || len(rawTools) == 0 {
-		return dsToolStats{}
-	}
-
-	// Only keep defer_loading and tool_search when the client explicitly asked
-	// for client-executed tool_search. Server-executed tool_search is unsupported
-	// by DeepSeek, so flipping it to "client" would send unexpected
-	// tool_search_call items to a client that does not implement a handler;
-	// eagerly loading all tools keeps behavior 100% transparent.
-	if !flags.disableToolSearch && !dsToolsHasClientToolSearch(rawTools) {
-		flags.disableToolSearch = true
-	}
-
-	out, stats := dsTransformToolSlice(rawTools, meta, allowedToolNames, cfg, flags, isV4Pro, logger)
-	if len(out) == 0 {
-		delete(req, "tools")
-	} else {
-		req["tools"] = out
-	}
-	return stats
-}
-
 func dsToolSliceHasWebSearch(rawTools []any) bool {
 	for _, entry := range rawTools {
 		tool, ok := entry.(map[string]any)
@@ -481,12 +479,12 @@ func dsTransformToolSlice(
 	logger *log.Logger,
 ) ([]any, dsToolStats) {
 	rawTools = dsUnwrapDefaultNamespaces(rawTools)
-	hasActiveWebSearch := !flags.disableWebSearch && dsToolSliceHasWebSearch(rawTools)
 	out := make([]any, 0, len(rawTools)+2)
 	var stats dsToolStats
 	addedWebSearch := false
 	addedReadURL := false
 	addedToolSearch := false
+	taken := reservedFunctionNames(rawTools)
 	seenFuncNames := make(map[string]bool)
 
 	registerSafeName := func(origName string) string {
@@ -496,7 +494,7 @@ func dsTransformToolSlice(
 		if existing, ok := meta.SanitizedByOrig[origName]; ok && !seenFuncNames[existing] {
 			return existing
 		}
-		safe := toolbridge.MakeSafeFunctionName(origName, seenFuncNames)
+		safe := toolbridge.MakeSafeFunctionName(origName, taken)
 		if safe != origName {
 			meta.RenamedFuncs[safe] = origName
 			meta.SanitizedByOrig[origName] = safe
@@ -510,6 +508,7 @@ func dsTransformToolSlice(
 			return
 		}
 		seenFuncNames[name] = true
+		taken[name] = true
 		if allowedToolNames != nil {
 			allowedToolNames[name] = true
 		}
@@ -578,40 +577,40 @@ func dsTransformToolSlice(
 			}
 
 		case "apply_patch":
-			meta.BuiltinApplyPatch = toolbridge.BuiltinApplyPatchFuncName
+			meta.BuiltinApplyPatch = bridgeAlias(toolbridge.BuiltinApplyPatchFuncName, taken)
 			desc, params := toolbridge.BuiltinApplyPatchDefinition()
 			if flags.stripStrict {
 				delete(params, "additionalProperties")
 			}
 			addFunction(map[string]any{
 				"type":        "function",
-				"name":        toolbridge.BuiltinApplyPatchFuncName,
+				"name":        meta.BuiltinApplyPatch,
 				"description": desc,
 				"parameters":  params,
 			})
 
 		case "local_shell":
-			meta.LocalShellFunc = toolbridge.LocalShellFuncName
+			meta.LocalShellFunc = bridgeAlias(toolbridge.LocalShellFuncName, taken)
 			desc, params := toolbridge.LocalShellDefinition()
 			if flags.stripStrict {
 				delete(params, "additionalProperties")
 			}
 			addFunction(map[string]any{
 				"type":        "function",
-				"name":        toolbridge.LocalShellFuncName,
+				"name":        meta.LocalShellFunc,
 				"description": desc,
 				"parameters":  params,
 			})
 
 		case "shell":
-			meta.ShellFunc = toolbridge.ShellFuncName
+			meta.ShellFunc = bridgeAlias(toolbridge.ShellFuncName, taken)
 			desc, params := toolbridge.ShellDefinition()
 			if flags.stripStrict {
 				delete(params, "additionalProperties")
 			}
 			addFunction(map[string]any{
 				"type":        "function",
-				"name":        toolbridge.ShellFuncName,
+				"name":        meta.ShellFunc,
 				"description": desc,
 				"parameters":  params,
 			})
@@ -636,7 +635,7 @@ func dsTransformToolSlice(
 				if subName == "" {
 					continue
 				}
-				flatName := toolbridge.MakeFlatNamespaceName(nsName, subName, seenFuncNames)
+				flatName := toolbridge.MakeFlatNamespaceName(nsName, subName, taken)
 				isCustom := subType == "custom"
 				meta.NamespaceByFlat[flatName] = toolbridge.NamespaceTarget{
 					Namespace: nsName,
@@ -711,10 +710,10 @@ func dsTransformToolSlice(
 			if !strings.EqualFold(strings.TrimSpace(execMode), "client") {
 				continue
 			}
-			if flags.disableToolSearch || hasActiveWebSearch {
+			if flags.disableToolSearch {
 				if _, hasParams := tool["parameters"].(map[string]any); hasParams && !addedToolSearch {
 					addedToolSearch = true
-					fnName := registerSafeName("tool_search")
+					fnName := bridgeAlias("tool_search", taken)
 					meta.ToolSearchFunc = fnName
 					desc, params := toolbridge.ToolSearchDefinition(tool)
 					if flags.stripStrict {
@@ -817,130 +816,87 @@ func dsBuildWrappedCustomFunc(name string, tool map[string]any, flags dsTransfor
 	return fn
 }
 
-func dsTransformToolChoice(req map[string]any, meta *toolbridge.ToolMeta) bool {
-	raw, exists := req["tool_choice"]
-	if !exists || raw == nil {
-		return false
+// DeepSeek does not implement allowed_tools. Restrict the actual definitions
+// and the DSML parser together, leaving the session's declarations intact.
+func dsTransformToolChoice(req map[string]any, meta *toolbridge.ToolMeta, allowed map[string]bool, searchDefinitions map[toolSelector]map[string]any) (bool, error) {
+	raw := req["tool_choice"]
+	if raw == nil {
+		return false, nil
 	}
-	if tools, ok := req["tools"].([]any); !ok || len(tools) == 0 {
-		delete(req, "tool_choice")
-		return false
-	}
+	tools, _ := req["tools"].([]any)
 	if s, ok := raw.(string); ok {
-		switch s {
-		case "none":
-			return true
-		case "auto", "required":
-			return false
-		default:
-			req["tool_choice"] = "auto"
-			return false
+		if s != "none" && s != "auto" && s != "required" {
+			return false, fmt.Errorf("unsupported tool_choice %q", s)
 		}
+		if len(tools) == 0 {
+			if s == "required" {
+				return false, errors.New("tool_choice requires a supported tool")
+			}
+			delete(req, "tool_choice")
+		}
+		return s == "none", nil
 	}
-	tc, ok := raw.(map[string]any)
+	choice, ok := object(raw)
 	if !ok {
-		req["tool_choice"] = "auto"
-		return false
+		return false, errors.New("tool_choice must be a string or an object")
 	}
-	tType, _ := tc["type"].(string)
-	switch tType {
-	case "function":
-		name, _ := tc["name"].(string)
-		if name == "" {
-			if fn, ok := tc["function"].(map[string]any); ok {
-				if nestedName, _ := fn["name"].(string); nestedName != "" {
-					name = nestedName
-					tc["name"] = name
-					delete(tc, "function")
-				}
+	if choice["type"] == "allowed_tools" {
+		return false, dsRestrictTools(req, choice, meta, allowed)
+	}
+
+	// Native search results live in input. A forced choice must use the
+	// actual wire type and name even for a tool found only there.
+	want := clientSelector(choice)
+	t := searchDefinitions[want]
+	if t == nil {
+		for _, rawTool := range tools {
+			def, _ := object(rawTool)
+			if upstreamSelector(def, meta) == want {
+				t = def
+				break
 			}
 		}
-		rawNS, _ := tc["namespace"].(string)
-		ns := toolbridge.NormalizeToolNamespace(rawNS)
-		delete(tc, "namespace")
-		if ns != "" && name != "" {
-			if flat, ok := meta.FlatByNamespaceKey[toolbridge.NSKey(ns, name)]; ok {
-				tc["name"] = flat
-			} else {
-				tc["name"] = toolbridge.SanitizeIdentifier(ns + "__" + name)
-			}
-		} else if safe, ok := meta.SanitizedByOrig[name]; ok && safe != "" {
-			tc["name"] = safe
-		}
-	case "custom":
-		name, _ := tc["name"].(string)
-		if name == "" {
-			if cm, ok := tc["custom"].(map[string]any); ok {
-				if nestedName, _ := cm["name"].(string); nestedName != "" {
-					name = nestedName
-					tc["name"] = name
-					delete(tc, "custom")
-				}
-			}
-		}
-		rawNS, _ := tc["namespace"].(string)
-		ns := toolbridge.NormalizeToolNamespace(rawNS)
-		delete(tc, "namespace")
-		target := name
-		if ns != "" && name != "" {
-			if flat, ok := meta.FlatByNamespaceKey[toolbridge.NSKey(ns, name)]; ok {
-				target = flat
-			} else {
-				target = toolbridge.SanitizeIdentifier(ns + "__" + name)
-			}
-		} else if safe, ok := meta.SanitizedByOrig[name]; ok && safe != "" {
-			target = safe
-		}
-		if meta.WrappedCustomTools[target] {
-			req["tool_choice"] = map[string]any{"type": "function", "name": target}
-		}
+	}
+	if t == nil {
+		return false, fmt.Errorf("tool_choice names undefined or unsupported %s %q", want.kind, want.name)
+	}
+	clear(allowed)
+	switch t["type"] {
+	case "function", "custom":
+		name := toolName(t)
+		allowed[name] = true
+		req["tool_choice"] = map[string]any{"type": t["type"], "name": name}
 	case "tool_search":
-		if meta.ToolSearchFunc != "" {
-			req["tool_choice"] = map[string]any{"type": "function", "name": meta.ToolSearchFunc}
-		} else if !meta.NativeToolSearch {
-			req["tool_choice"] = "auto"
-		}
-	case "apply_patch":
-		if meta.BuiltinApplyPatch != "" {
-			req["tool_choice"] = map[string]any{"type": "function", "name": meta.BuiltinApplyPatch}
-		}
-	case "local_shell":
-		if meta.LocalShellFunc != "" {
-			req["tool_choice"] = map[string]any{"type": "function", "name": meta.LocalShellFunc}
-		}
-	case "shell":
-		if meta.ShellFunc != "" {
-			req["tool_choice"] = map[string]any{"type": "function", "name": meta.ShellFunc}
-		}
-	case "web_search", "web_search_preview", "web_search_preview_2025_03_11", "deepseek_web_search", "deepseek_read_url":
-		req["tool_choice"] = "auto"
-	case "allowed_tools":
-		mode, _ := tc["mode"].(string)
-		if mode != "required" && mode != "none" {
-			mode = "auto"
-		}
-		req["tool_choice"] = mode
-		return mode == "none"
+		allowed["tool_search"] = true
+		req["tool_choice"] = map[string]any{"type": "tool_search"}
 	default:
-		req["tool_choice"] = "auto"
+		// Hosted search tools don't support a named choice.
+		req["tools"] = []any{t}
+		req["tool_choice"] = "required"
 	}
-	return false
+	return false, nil
 }
 
-func dsTransformInput(
-	req map[string]any,
-	prevSnap *toolbridge.SessionSnapshot,
-	sessStore *toolbridge.SessionStore,
-	meta *toolbridge.ToolMeta,
-	allowedToolNames map[string]bool,
-	cfg DeepSeekConfig,
-	flags dsTransformFlags,
-	isV4Pro bool,
-	hasNativeApplyPatch bool,
-	logger *log.Logger,
-) ([]map[string]any, bool) {
-	incoming := dsExtractInputItems(req["input"])
+// The native Responses and Chat endpoints both need an explicit subset.
+func dsRestrictTools(req, choice map[string]any, meta *toolbridge.ToolMeta, allowed map[string]bool) error {
+	tools, _ := req["tools"].([]any)
+	mode, selected, err := resolveAllowedTools(choice, tools, meta)
+	if err != nil {
+		return err
+	}
+	req["tools"] = dsAnySliceFromMaps(selected)
+	req["tool_choice"] = mode
+	clear(allowed)
+	for _, t := range selected {
+		if name := toolName(t); name != "" {
+			allowed[name] = true
+		}
+	}
+	return nil
+}
 
+func dsCombineInput(raw any, prevSnap *toolbridge.SessionSnapshot) []map[string]any {
+	incoming := dsExtractInputItems(raw)
 	var combined []map[string]any
 	if prevSnap != nil && len(prevSnap.HistoryItems) > 0 {
 		combined = append(combined, prevSnap.HistoryItems...)
@@ -960,20 +916,107 @@ func dsTransformInput(
 		combined = incoming
 	}
 
+	return combined
+}
+
+// Keep search history in client form between turns. Native search and its
+// function fallback can alternate after web_search, a model change or a retry.
+func dsWireInputs(items []map[string]any, meta *toolbridge.ToolMeta, defs map[toolSelector]map[string]any) []any {
+	out := make([]any, 0, len(items))
+	for _, item := range items {
+		switch item["type"] {
+		case "tool_search_call":
+			if meta.ToolSearchFunc != "" {
+				fc := map[string]any{
+					"type": "function_call", "name": meta.ToolSearchFunc, "call_id": item["call_id"],
+					"arguments": cmp.Or(dsStringifyAny(item["arguments"]), "{}"),
+				}
+				copyFields(item, fc, "id")
+				out = append(out, fc)
+			} else if meta.NativeToolSearch {
+				out = append(out, item)
+			}
+		case "tool_search_output":
+			tools, _ := item["tools"].([]any)
+			if meta.ToolSearchFunc != "" {
+				out = append(out, map[string]any{
+					"type": "function_call_output", "call_id": item["call_id"], "output": dsStringifyAny(tools),
+				})
+			} else if meta.NativeToolSearch {
+				normalized := make([]any, 0, len(tools))
+				for _, key := range definitionSelectors(tools) {
+					if def := defs[key]; def != nil {
+						normalized = append(normalized, def)
+					}
+				}
+				search := maps.Clone(item)
+				search["tools"] = normalized
+				out = append(out, search)
+			}
+		default:
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+// Rebind a previous upstream alias by client identity. Historical calls may
+// need replay even when the current namespace no longer declares the tool.
+func dsRebindHistoryCall(item map[string]any, previous, current *toolbridge.ToolMeta) map[string]any {
+	name := stringValue(item["name"])
+	kind, orig, ns := previous.ClassifyFunctionCall(name)
+	var newName string
+	switch kind {
+	case toolbridge.CallKindToolSearch:
+		return toolbridge.BuildToolSearchCallItem(stringValue(item["id"]), stringValue(item["call_id"]), dsStringifyAny(item["arguments"]), stringValue(item["status"]))
+	case toolbridge.CallKindBuiltinApplyPatch:
+		newName = current.BuiltinApplyPatch
+	case toolbridge.CallKindShell:
+		newName = current.ShellFunc
+	case toolbridge.CallKindLocalShell:
+		newName = current.LocalShellFunc
+	case toolbridge.CallKindNamespaceFunc, toolbridge.CallKindWrappedCustom:
+		if ns != "" {
+			newName = current.FlatByNamespaceKey[toolbridge.NSKey(ns, orig)]
+		} else {
+			newName = cmp.Or(current.SanitizedByOrig[orig], orig)
+		}
+	}
+	if newName != "" && newName != name {
+		item = maps.Clone(item)
+		item["name"] = newName
+	}
+	return item
+}
+
+func dsTransformInput(
+	req map[string]any,
+	combined []map[string]any,
+	prevSnap *toolbridge.SessionSnapshot,
+	sessStore *toolbridge.SessionStore,
+	meta *toolbridge.ToolMeta,
+	flags dsTransformFlags,
+	isV4Pro bool,
+	hasNativeApplyPatch bool,
+) ([]map[string]any, bool) {
 	out := make([]map[string]any, 0, len(combined))
 	seenCallIDs := make(map[string]string)
+	localCalls := make(localShellCalls)
 	hasImages := false
 
-	for _, rawItem := range combined {
-		item := dsCloneMap(rawItem)
+	// Keep the previous snapshot intact for the reuse comparison. Most
+	// normalizers build new maps. Copy only items edited in place.
+	for idx, item := range combined {
 		if item == nil {
 			continue
+		}
+		if prevSnap != nil && idx < len(prevSnap.HistoryItems) && item["type"] == "function_call" {
+			item = dsRebindHistoryCall(item, prevSnap.ToolMeta, meta)
 		}
 		iType, _ := item["type"].(string)
 		if iType == "" {
 			if _, hasRole := item["role"]; hasRole {
 				iType = "message"
-				item["type"] = "message"
 			}
 		}
 
@@ -1025,12 +1068,14 @@ func dsTransformInput(
 				}
 			}
 			callID, _ := item["call_id"].(string)
+			// Saved bridged local_shell calls are ordinary function calls here.
+			localCalls.remember(item)
 			if name == "apply_patch" && hasNativeApplyPatch && !flags.wrapApplyPatch && !meta.WrappedCustomTools["apply_patch"] {
 				ct := map[string]any{
 					"type":    "custom_tool_call",
 					"call_id": callID,
 					"name":    "apply_patch",
-					"input":   toolbridge.ExtractWrappedCustomInput(argsStr),
+					"input":   meta.CustomInput(argsStr),
 				}
 				if id, _ := item["id"].(string); id != "" {
 					ct["id"] = id
@@ -1095,7 +1140,6 @@ func dsTransformInput(
 
 			shouldWrap := name != "apply_patch" || ns != "" || meta.WrappedCustomTools[flatName] || flags.wrapApplyPatch
 			if shouldWrap {
-				meta.WrappedCustomTools[flatName] = true
 				argsBytes, _ := marshalJSONNoEscape(map[string]string{"input": rawIn})
 				fc := map[string]any{
 					"type":      "function_call",
@@ -1156,7 +1200,7 @@ func dsTransformInput(
 			fc := map[string]any{
 				"type":      "function_call",
 				"call_id":   callID,
-				"name":      toolbridge.BuiltinApplyPatchFuncName,
+				"name":      cmp.Or(meta.BuiltinApplyPatch, toolbridge.BuiltinApplyPatchFuncName),
 				"arguments": string(argsBytes),
 			}
 			if id, _ := item["id"].(string); id != "" {
@@ -1184,6 +1228,7 @@ func dsTransformInput(
 			})
 
 		case "local_shell_call":
+			localCalls.remember(item)
 			callID, _ := item["call_id"].(string)
 			action, _ := item["action"].(map[string]any)
 			actionCopy := dsCloneMap(action)
@@ -1195,7 +1240,7 @@ func dsTransformInput(
 			fc := map[string]any{
 				"type":      "function_call",
 				"call_id":   callID,
-				"name":      toolbridge.LocalShellFuncName,
+				"name":      cmp.Or(meta.LocalShellFunc, toolbridge.LocalShellFuncName),
 				"arguments": string(argsBytes),
 			}
 			if id, _ := item["id"].(string); id != "" {
@@ -1207,7 +1252,7 @@ func dsTransformInput(
 			out = append(out, fc)
 
 		case "local_shell_call_output":
-			callID, _ := item["call_id"].(string)
+			callID := localCalls.outputID(item)
 			if callID == "" || seenCallIDs[callID] == "" {
 				out = append(out, dsOrphanOutputAsMessage(callID, item["output"]))
 				continue
@@ -1227,7 +1272,7 @@ func dsTransformInput(
 			fc := map[string]any{
 				"type":      "function_call",
 				"call_id":   callID,
-				"name":      toolbridge.ShellFuncName,
+				"name":      cmp.Or(meta.ShellFunc, toolbridge.ShellFuncName),
 				"arguments": string(argsBytes),
 			}
 			if id, _ := item["id"].(string); id != "" {
@@ -1252,62 +1297,29 @@ func dsTransformInput(
 
 		case "web_search_call":
 			if !flags.disableWebSearch {
+				item = maps.Clone(item)
 				delete(item, "internal_chat_message_metadata_passthrough")
 				delete(item, "encrypted_content")
 				out = append(out, item)
 			}
 
-		case "tool_search_call":
-			if meta.ToolSearchFunc != "" {
-				callID, _ := item["call_id"].(string)
-				argsStr := dsStringifyAny(item["arguments"])
-				if strings.TrimSpace(argsStr) == "" || argsStr == "null" {
-					argsStr = "{}"
-				}
-				fc := map[string]any{
-					"type":      "function_call",
-					"call_id":   callID,
-					"name":      meta.ToolSearchFunc,
-					"arguments": argsStr,
-				}
-				if id, _ := item["id"].(string); id != "" {
-					fc["id"] = id
-				}
-				if callID != "" {
-					seenCallIDs[callID] = "function_call"
-				}
-				out = append(out, fc)
-			} else if !flags.disableToolSearch {
-				delete(item, "internal_chat_message_metadata_passthrough")
-				delete(item, "encrypted_content")
-				out = append(out, item)
+		case "tool_search_call", "tool_search_output":
+			if stringValue(item["execution"]) == "server" {
+				continue
 			}
-
-		case "tool_search_output":
-			if meta.ToolSearchFunc != "" {
-				callID, _ := item["call_id"].(string)
-				if callID == "" || seenCallIDs[callID] == "" {
+			callID := stringValue(item["call_id"])
+			if iType == "tool_search_call" {
+				seenCallIDs[callID] = iType
+			} else if callID == "" || seenCallIDs[callID] != "tool_search_call" {
+				if meta.ToolSearchFunc != "" {
 					out = append(out, dsOrphanOutputAsMessage(callID, item["tools"]))
-					continue
 				}
-				outStr := dsStringifyAny(item["tools"])
-				if outStr == "" || outStr == "null" {
-					outStr = "[]"
-				}
-				out = append(out, map[string]any{
-					"type":    "function_call_output",
-					"call_id": callID,
-					"output":  outStr,
-				})
-			} else if !flags.disableToolSearch {
-				delete(item, "internal_chat_message_metadata_passthrough")
-				delete(item, "encrypted_content")
-				if rawDiscovered, ok := item["tools"].([]any); ok && len(rawDiscovered) > 0 {
-					normTools, _ := dsTransformToolSlice(rawDiscovered, meta, allowedToolNames, cfg, flags, isV4Pro, logger)
-					item["tools"] = normTools
-				}
-				out = append(out, item)
+				continue
 			}
+			item = maps.Clone(item)
+			delete(item, "internal_chat_message_metadata_passthrough")
+			delete(item, "encrypted_content")
+			out = append(out, item)
 
 		case "item_reference":
 			if id, _ := item["id"].(string); id != "" && sessStore != nil {
@@ -1339,7 +1351,7 @@ func dsEnforceToolCallPairing(items []map[string]any) []map[string]any {
 	outputsByCallID := make(map[string][]int)
 	for idx, it := range items {
 		t, _ := it["type"].(string)
-		if t == "function_call_output" || t == "custom_tool_call_output" {
+		if t == "function_call_output" || t == "custom_tool_call_output" || t == "tool_search_output" {
 			if cid, _ := it["call_id"].(string); cid != "" {
 				outputsByCallID[cid] = append(outputsByCallID[cid], idx)
 			}
@@ -1354,7 +1366,7 @@ func dsEnforceToolCallPairing(items []map[string]any) []map[string]any {
 			continue
 		}
 		t, _ := items[i]["type"].(string)
-		if t != "function_call" && t != "custom_tool_call" {
+		if t != "function_call" && t != "custom_tool_call" && t != "tool_search_call" {
 			consumed[i] = true
 			res = append(res, items[i])
 			continue
@@ -1372,7 +1384,7 @@ func dsEnforceToolCallPairing(items []map[string]any) []map[string]any {
 				continue
 			}
 			ct, _ := items[i]["type"].(string)
-			if ct != "function_call" && ct != "custom_tool_call" {
+			if ct != "function_call" && ct != "custom_tool_call" && ct != "tool_search_call" {
 				break
 			}
 			consumed[i] = true
@@ -1402,7 +1414,7 @@ func dsEnforceToolCallPairing(items []map[string]any) []map[string]any {
 				continue
 			}
 			ot, _ := items[j]["type"].(string)
-			if ot != "function_call_output" && ot != "custom_tool_call_output" {
+			if ot != "function_call_output" && ot != "custom_tool_call_output" && ot != "tool_search_output" {
 				break
 			}
 			cid, _ := items[j]["call_id"].(string)
@@ -1431,6 +1443,12 @@ func dsEnforceToolCallPairing(items []map[string]any) []map[string]any {
 				paired[bc.callID] = true
 				res = append(res, items[foundIdx])
 			} else {
+				if bc.callType == "tool_search_call" {
+					res = append(res, map[string]any{
+						"type": "tool_search_output", "call_id": bc.callID, "execution": "client", "status": "completed", "tools": []any{},
+					})
+					continue
+				}
 				outType := "function_call_output"
 				if bc.callType == "custom_tool_call" {
 					outType = "custom_tool_call_output"
@@ -1591,7 +1609,7 @@ func dsNormalizeReasoningItem(item map[string]any, sessStore *toolbridge.Session
 			}
 		}
 		if enc, _ := item["encrypted_content"].(string); enc != "" {
-			if cached, ok := sessStore.GetReasoning(enc); ok {
+			if cached, ok := sessStore.GetReasoning(strings.TrimPrefix(enc, dsReasoningTokenPrefix)); ok {
 				return cached
 			}
 		}
@@ -1791,9 +1809,9 @@ func dsItemDedupKey(item map[string]any) string {
 	t, _ := item["type"].(string)
 	if callID, _ := item["call_id"].(string); callID != "" && t != "" {
 		switch t {
-		case "function_call", "custom_tool_call", "apply_patch_call", "local_shell_call", "shell_call":
+		case "function_call", "custom_tool_call", "apply_patch_call", "local_shell_call", "shell_call", "tool_search_call":
 			return "call:" + callID
-		case "function_call_output", "custom_tool_call_output", "apply_patch_call_output", "local_shell_call_output", "shell_call_output":
+		case "function_call_output", "custom_tool_call_output", "apply_patch_call_output", "local_shell_call_output", "shell_call_output", "tool_search_output":
 			return "call_output:" + callID
 		default:
 			return t + ":call:" + callID

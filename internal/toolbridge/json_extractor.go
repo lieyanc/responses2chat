@@ -212,18 +212,23 @@ func isJSONSpace(c byte) bool {
 // wrappers, single-key string wrappers (`{"code": "..."}`), truncated JSON
 // strings, and stray trailing DSML closing tags.
 func ExtractWrappedCustomInput(argsJSON string) string {
-	cleaned := SanitizeLeakedDSMLTail(argsJSON)
-	if extracted, ok := extractCustomInputFromJSON(cleaned); ok {
-		return SanitizeLeakedDSMLTail(extracted)
+	return SanitizeLeakedDSMLTail(UnwrapCustomInput(SanitizeLeakedDSMLTail(argsJSON)))
+}
+
+// UnwrapCustomInput decodes the function wrapper without interpreting any
+// markup inside the payload.
+func UnwrapCustomInput(argsJSON string) string {
+	if extracted, ok := extractCustomInputFromJSON(argsJSON); ok {
+		return extracted
 	}
 	// Fallback for truncated JSON like `{"input":"const x = 1;...`
-	if strings.HasPrefix(strings.TrimSpace(cleaned), "{") {
+	if strings.HasPrefix(strings.TrimSpace(argsJSON), "{") {
 		var ext JSONInputExtractor
-		if partial := ext.Feed(cleaned); partial != "" {
-			return SanitizeLeakedDSMLTail(partial)
+		if partial := ext.Feed(argsJSON); partial != "" {
+			return partial
 		}
 	}
-	return cleaned
+	return argsJSON
 }
 
 func extractCustomInputFromJSON(raw string) (string, bool) {

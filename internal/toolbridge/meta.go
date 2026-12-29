@@ -39,6 +39,7 @@ type NamespaceTarget struct {
 // ToolMeta tracks tool-bridge mappings needed to reverse-translate model
 // outputs and replay multi-turn tool calls cleanly.
 type ToolMeta struct {
+	DisableDSML        bool                       // preserve literal DSML in structured custom inputs
 	WrappedCustomTools map[string]bool            // custom tool names bridged via function wrapper
 	NativeCustomTools  map[string]bool            // custom tool names forwarded natively (e.g. apply_patch)
 	RenamedFuncs       map[string]string          // sanitized upstream name -> original client tool name
@@ -68,6 +69,7 @@ func (m *ToolMeta) Clone() *ToolMeta {
 		return NewToolMeta()
 	}
 	cp := NewToolMeta()
+	cp.DisableDSML = m.DisableDSML
 	for k, v := range m.WrappedCustomTools {
 		cp.WrappedCustomTools[k] = v
 	}
@@ -160,6 +162,15 @@ func (m *ToolMeta) ClassifyFunctionCall(name string) (kind CallKind, origName, n
 	return CallKindNative, name, ""
 }
 
+// CustomInput preserves the native function bridge even when markup recovery
+// is disabled.
+func (m *ToolMeta) CustomInput(arguments string) string {
+	if m != nil && m.DisableDSML {
+		return UnwrapCustomInput(arguments)
+	}
+	return ExtractWrappedCustomInput(arguments)
+}
+
 // RewriteFunctionCallItem rewrites an upstream function_call output item into
 // the client-expected Responses item shape according to ToolMeta.
 func (m *ToolMeta) RewriteFunctionCallItem(id, callID, name, arguments, status string) map[string]any {
@@ -216,7 +227,7 @@ func (m *ToolMeta) RewriteFunctionCallItem(id, callID, name, arguments, status s
 			"type":    "custom_tool_call",
 			"call_id": callID,
 			"name":    origName,
-			"input":   ExtractWrappedCustomInput(arguments),
+			"input":   m.CustomInput(arguments),
 			"status":  status,
 		}
 		if ns != "" {

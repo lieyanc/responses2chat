@@ -157,6 +157,7 @@ func buildGatewayHandler(cfg config.Config, logger *log.Logger) (*gateway.Handle
 			MapWebSearch:             cfg.DeepSeek.MapWebSearchEnabled(),
 			EnableReadURL:            cfg.DeepSeek.EnableReadURLEnabled(),
 			ConflictStrategy:         cfg.DeepSeek.ConflictStrategyOrDefault(),
+			DisableDSML:              cfg.DeepSeek.DisableDSML,
 			MirrorReasoningToSummary: cfg.DeepSeek.MirrorReasoningToSummary,
 			DefaultReasoningEffort:   cfg.DeepSeek.DefaultReasoningEffort,
 			SessionStore:             sessStore,

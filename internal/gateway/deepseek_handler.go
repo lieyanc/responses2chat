@@ -41,9 +41,6 @@ func (h *Handler) handleDeepSeekResponses(w http.ResponseWriter, r *http.Request
 	}
 
 	flags := dsTransformFlags{}
-	if h.deepseek.ConflictStrategy == "always_wrap" && dsRequestHasWebSearch(rawReq) {
-		flags.wrapApplyPatch = true
-	}
 
 	tr, err := transformDeepSeekResponsesRequest(rawReq, h.deepseek, flags, h.logger)
 	if err != nil {
@@ -54,19 +51,19 @@ func (h *Handler) handleDeepSeekResponses(w http.ResponseWriter, r *http.Request
 		h.logger.Printf("deepseek_responses: requested=%s target=%s stream=%t raw_tools=0[] sent_tools=%d%s allowed=%d%s tool_choice=%s->%s tc_none=%t recover_dsml=%t prev_resp=%s raw_keys=%s",
 			logField(tr.originalModel), logField(stringValue(tr.payload["model"])), tr.stream,
 			tr.sentToolCount, tr.sentToolSum, len(tr.allowedToolNames), dsSummarizeAllowedTools(tr.allowedToolNames),
-			tr.rawToolChoice, tr.sentToolChoice, tr.toolChoiceNone, dsShouldRecoverDSML(tr), tr.prevRespStatus, tr.rawTopKeys)
+			tr.rawToolChoice, tr.sentToolChoice, tr.toolChoiceNone, tr.relayTools().recoverDSML(), tr.prevRespStatus, tr.rawTopKeys)
 	} else if tr.addToolItemCount > 0 {
 		h.logger.Printf("deepseek_responses: requested=%s target=%s stream=%t raw_tools=%d%s add_tools=%d%s sent_tools=%d%s allowed=%d%s tool_choice=%s->%s tc_none=%t recover_dsml=%t prev_resp=%s",
 			logField(tr.originalModel), logField(stringValue(tr.payload["model"])), tr.stream,
 			tr.rawToolCount, tr.rawToolSummary, tr.addToolCount, tr.addToolSummary, tr.sentToolCount, tr.sentToolSum,
 			len(tr.allowedToolNames), dsSummarizeAllowedTools(tr.allowedToolNames),
-			tr.rawToolChoice, tr.sentToolChoice, tr.toolChoiceNone, dsShouldRecoverDSML(tr), tr.prevRespStatus)
+			tr.rawToolChoice, tr.sentToolChoice, tr.toolChoiceNone, tr.relayTools().recoverDSML(), tr.prevRespStatus)
 	} else {
 		h.logger.Printf("deepseek_responses: requested=%s target=%s stream=%t raw_tools=%d%s sent_tools=%d%s allowed=%d%s tool_choice=%s->%s tc_none=%t recover_dsml=%t prev_resp=%s",
 			logField(tr.originalModel), logField(stringValue(tr.payload["model"])), tr.stream,
 			tr.rawToolCount, tr.rawToolSummary, tr.sentToolCount, tr.sentToolSum,
 			len(tr.allowedToolNames), dsSummarizeAllowedTools(tr.allowedToolNames),
-			tr.rawToolChoice, tr.sentToolChoice, tr.toolChoiceNone, dsShouldRecoverDSML(tr), tr.prevRespStatus)
+			tr.rawToolChoice, tr.sentToolChoice, tr.toolChoiceNone, tr.relayTools().recoverDSML(), tr.prevRespStatus)
 	}
 
 	upstreamCtx := r.Context()
@@ -219,11 +216,15 @@ func (h *Handler) handleDeepSeekChatCompletions(w http.ResponseWriter, r *http.R
 
 	origModel, _ := rawReq["model"].(string)
 	stream, _ := rawReq["stream"].(bool)
-	sanitized, hasStrict, allowedTools, toolChoiceNone := h.transformDeepSeekChatRequest(rawReq, false)
+	sanitized, hasStrict, tools, err := h.transformDeepSeekChatRequest(rawReq, false)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error(), "invalid_request_error", nil)
+		return
+	}
 	rawChatToolCount, rawChatToolSum := dsSummarizeTools(rawReq["tools"])
 	h.logger.Printf("deepseek_chat: requested=%s target=%s stream=%t raw_tools=%d%s allowed=%d%s tc_none=%t",
 		logField(origModel), logField(stringValue(sanitized["model"])), stream,
-		rawChatToolCount, rawChatToolSum, len(allowedTools), dsSummarizeAllowedTools(allowedTools), toolChoiceNone)
+		rawChatToolCount, rawChatToolSum, len(tools.allowed), dsSummarizeAllowedTools(tools.allowed), tools.none)
 
 	upstreamCtx := r.Context()
 	if !stream {
@@ -271,7 +272,11 @@ func (h *Handler) handleDeepSeekChatCompletions(w http.ResponseWriter, r *http.R
 		_ = resp.Body.Close()
 		lower := strings.ToLower(string(errBody))
 		if readErr == nil && (strings.Contains(lower, "strict") || strings.Contains(lower, "schema")) {
-			retryReq, _, retryAllowed, retryNone := h.transformDeepSeekChatRequest(rawReq, true)
+			retryReq, _, retryTools, err := h.transformDeepSeekChatRequest(rawReq, true)
+			if err != nil {
+				writeAPIError(w, http.StatusBadRequest, err.Error(), "invalid_request_error", nil)
+				return
+			}
 			retryResp, rErr := send(retryReq)
 			if rErr != nil {
 				if r.Context().Err() != nil {
@@ -280,8 +285,7 @@ func (h *Handler) handleDeepSeekChatCompletions(w http.ResponseWriter, r *http.R
 				writeAPIError(w, http.StatusBadGateway, "upstream request failed", "upstream_error", nil)
 				return
 			}
-			allowedTools = retryAllowed
-			toolChoiceNone = retryNone
+			tools = retryTools
 			resp = retryResp
 		} else {
 			copyEndToEndHeaders(w.Header(), resp.Header)
@@ -313,7 +317,7 @@ func (h *Handler) handleDeepSeekChatCompletions(w http.ResponseWriter, r *http.R
 		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache, no-transform")
 		w.WriteHeader(resp.StatusCode)
-		if err := streamRewriteDeepSeekChat(w, resp.Body, origModel, h.deepseek.RestoreResponseModel, allowedTools, toolChoiceNone, h.maxUpstreamBodySize, h.logger); err != nil && r.Context().Err() == nil {
+		if err := streamRewriteDeepSeekChat(w, resp.Body, origModel, h.deepseek.RestoreResponseModel, tools, h.maxUpstreamBodySize, h.logger); err != nil && r.Context().Err() == nil {
 			h.logger.Printf("deepseek_chat stream relay failed: %s", logField(err.Error()))
 		}
 		return
@@ -328,7 +332,7 @@ func (h *Handler) handleDeepSeekChatCompletions(w http.ResponseWriter, r *http.R
 		writeAPIError(w, http.StatusBadGateway, "failed to read upstream response", "upstream_error", nil)
 		return
 	}
-	respBytes = dsRewriteChatNonStreamResponse(respBytes, origModel, h.deepseek.RestoreResponseModel, allowedTools, toolChoiceNone, h.logger)
+	respBytes = dsRewriteChatNonStreamResponse(respBytes, origModel, h.deepseek.RestoreResponseModel, tools, h.logger)
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(respBytes)
@@ -354,11 +358,11 @@ func (h *Handler) handleDeepSeekMessages(w http.ResponseWriter, r *http.Request)
 
 	origModel, _ := rawReq["model"].(string)
 	stream, _ := rawReq["stream"].(bool)
-	sanitized, allowedTools, toolChoiceNone := h.transformDeepSeekMessagesRequest(rawReq)
+	sanitized, tools := h.transformDeepSeekMessagesRequest(rawReq)
 	rawMsgToolCount, rawMsgToolSum := dsSummarizeTools(rawReq["tools"])
 	h.logger.Printf("deepseek_messages: requested=%s target=%s stream=%t raw_tools=%d%s allowed=%d%s tc_none=%t",
 		logField(origModel), logField(stringValue(sanitized["model"])), stream,
-		rawMsgToolCount, rawMsgToolSum, len(allowedTools), dsSummarizeAllowedTools(allowedTools), toolChoiceNone)
+		rawMsgToolCount, rawMsgToolSum, len(tools.allowed), dsSummarizeAllowedTools(tools.allowed), tools.none)
 
 	encoded, err := encodeJSONLimited(sanitized, h.maxBodySize)
 	if err != nil {
@@ -430,7 +434,7 @@ func (h *Handler) handleDeepSeekMessages(w http.ResponseWriter, r *http.Request)
 		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache, no-transform")
 		w.WriteHeader(resp.StatusCode)
-		if err := streamRewriteDeepSeekMessages(w, resp.Body, origModel, h.deepseek.RestoreResponseModel, allowedTools, toolChoiceNone, h.maxUpstreamBodySize, h.logger); err != nil && r.Context().Err() == nil {
+		if err := streamRewriteDeepSeekMessages(w, resp.Body, origModel, h.deepseek.RestoreResponseModel, tools, h.maxUpstreamBodySize, h.logger); err != nil && r.Context().Err() == nil {
 			h.logger.Printf("deepseek_messages stream relay failed: %s", logField(err.Error()))
 		}
 		return
@@ -445,7 +449,7 @@ func (h *Handler) handleDeepSeekMessages(w http.ResponseWriter, r *http.Request)
 		writeAnthropicAPIError(w, http.StatusBadGateway, "api_error", "failed to read upstream response")
 		return
 	}
-	respBytes = dsRewriteMessagesNonStreamResponse(respBytes, origModel, h.deepseek.RestoreResponseModel, allowedTools, toolChoiceNone, h.logger)
+	respBytes = dsRewriteMessagesNonStreamResponse(respBytes, origModel, h.deepseek.RestoreResponseModel, tools, h.logger)
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(respBytes)
@@ -501,7 +505,7 @@ var dsUnsupportedChatFields = []string{
 	"web_search_options",
 }
 
-func (h *Handler) transformDeepSeekChatRequest(raw map[string]any, stripStrict bool) (map[string]any, bool, map[string]bool, bool) {
+func (h *Handler) transformDeepSeekChatRequest(raw map[string]any, stripStrict bool) (map[string]any, bool, dsRelayTools, error) {
 	req := dsCloneMap(raw)
 	origModel, _ := req["model"].(string)
 	req["model"] = h.deepseek.resolveTargetModel(origModel)
@@ -520,6 +524,7 @@ func (h *Handler) transformDeepSeekChatRequest(raw map[string]any, stripStrict b
 		}
 	}
 
+	tools := newDSRelayTools(h.deepseek.DisableDSML)
 	if msgs, ok := req["messages"].([]any); ok {
 		for _, el := range msgs {
 			m, ok := el.(map[string]any)
@@ -531,6 +536,21 @@ func (h *Handler) transformDeepSeekChatRequest(raw map[string]any, stripStrict b
 				m["role"] = "system"
 			}
 			if role == "assistant" {
+				// History uses the client's custom call shape, even after the tool
+				// is removed from the active set.
+				calls, _ := m["tool_calls"].([]any)
+				for _, rawCall := range calls {
+					call, _ := object(rawCall)
+					if call["type"] == "custom" {
+						custom, _ := object(call["custom"])
+						call["type"] = "function"
+						call["function"] = map[string]any{
+							"name":      custom["name"],
+							"arguments": dsStringifyAny(map[string]any{"input": custom["input"]}),
+						}
+						delete(call, "custom")
+					}
+				}
 				if parts, ok := m["content"].([]any); ok {
 					filtered := make([]any, 0, len(parts))
 					hadImg := false
@@ -564,7 +584,6 @@ func (h *Handler) transformDeepSeekChatRequest(raw map[string]any, stripStrict b
 	hasStrict := false
 	addedWS := false
 	addedReadURL := false
-	allowedTools := make(map[string]bool)
 	if rawTools, ok := req["tools"].([]any); ok {
 		outTools := make([]any, 0, len(rawTools)+2)
 		for _, el := range rawTools {
@@ -577,7 +596,7 @@ func (h *Handler) transformDeepSeekChatRequest(raw map[string]any, stripStrict b
 			case "function":
 				if fn, ok := t["function"].(map[string]any); ok {
 					if name, _ := fn["name"].(string); name != "" {
-						allowedTools[name] = true
+						tools.allowed[name] = true
 					}
 					if _, hasParams := fn["parameters"]; !hasParams {
 						fn["parameters"] = map[string]any{"type": "object", "properties": map[string]any{}}
@@ -600,7 +619,8 @@ func (h *Handler) transformDeepSeekChatRequest(raw map[string]any, stripStrict b
 					srcForDesc = t
 				}
 				if name != "" {
-					allowedTools[name] = true
+					tools.meta.WrappedCustomTools[name] = true
+					tools.allowed[name] = true
 					outTools = append(outTools, map[string]any{
 						"type": "function",
 						"function": map[string]any{
@@ -645,28 +665,41 @@ func (h *Handler) transformDeepSeekChatRequest(raw map[string]any, stripStrict b
 		req["tools"] = ws
 	}
 
-	toolChoiceNone := false
-	if tcStr, ok := req["tool_choice"].(string); ok && tcStr == "none" {
-		toolChoiceNone = true
-	} else if tc, ok := req["tool_choice"].(map[string]any); ok {
-		tType, _ := tc["type"].(string)
-		if tType == "web_search" || tType == "deepseek_web_search" || tType == "deepseek_read_url" {
+	tools.none = req["tool_choice"] == "none"
+	if tc, ok := object(req["tool_choice"]); ok {
+		switch tc["type"] {
+		case "web_search", "deepseek_web_search", "deepseek_read_url":
 			req["tool_choice"] = "auto"
+			clear(tools.allowed)
+		case "custom":
+			name := toolName(tc)
+			if !tools.meta.WrappedCustomTools[name] {
+				return nil, false, tools, errors.New("tool_choice names an undefined custom tool")
+			}
+			req["tool_choice"] = chatFunctionChoice(name)
+			tools.restrictTo(name)
+		case "function":
+			tools.restrictTo(toolName(tc))
+		case "allowed_tools":
+			subset, _ := object(tc["allowed_tools"])
+			if err := dsRestrictTools(req, subset, tools.meta, tools.allowed); err != nil {
+				return nil, false, tools, err
+			}
 		}
 	}
 
 	for _, f := range dsUnsupportedChatFields {
 		delete(req, f)
 	}
-	return req, hasStrict, allowedTools, toolChoiceNone
+	return req, hasStrict, tools, nil
 }
 
-func (h *Handler) transformDeepSeekMessagesRequest(raw map[string]any) (map[string]any, map[string]bool, bool) {
+func (h *Handler) transformDeepSeekMessagesRequest(raw map[string]any) (map[string]any, dsRelayTools) {
 	req := dsCloneMap(raw)
 	origModel, _ := req["model"].(string)
 	req["model"] = h.deepseek.resolveTargetModel(origModel)
 
-	allowedTools := make(map[string]bool)
+	tools := newDSRelayTools(h.deepseek.DisableDSML)
 	if rawTools, ok := req["tools"].([]any); ok && len(rawTools) > 0 {
 		outTools := make([]any, 0, len(rawTools)+1)
 		addedWS := false
@@ -701,22 +734,24 @@ func (h *Handler) transformDeepSeekMessagesRequest(raw map[string]any) (map[stri
 				continue
 			}
 			if tName != "" {
-				allowedTools[tName] = true
+				tools.allowed[tName] = true
 			}
 			outTools = append(outTools, t)
 		}
 		req["tools"] = outTools
 	}
 
-	toolChoiceNone := false
 	if tc, ok := req["tool_choice"].(map[string]any); ok {
 		if tType, _ := tc["type"].(string); tType == "none" {
-			toolChoiceNone = true
+			tools.none = true
 		} else if name, _ := tc["name"].(string); name == "deepseek_web_search" || name == "deepseek_read_url" || strings.HasPrefix(name, "web_search") {
 			req["tool_choice"] = map[string]any{"type": "auto"}
+			clear(tools.allowed)
+		} else if tType == "tool" {
+			tools.restrictTo(name)
 		}
 	}
-	return req, allowedTools, toolChoiceNone
+	return req, tools
 }
 
 func dsComputeDowngradeFlags(curr dsTransformFlags, tr *dsTransformedRequest, errBody string) (dsTransformFlags, bool) {
@@ -775,34 +810,6 @@ func dsComputeDowngradeFlags(curr dsTransformFlags, tr *dsTransformedRequest, er
 		changed = true
 	}
 	return next, changed
-}
-
-func dsRequestHasWebSearch(rawReq map[string]any) bool {
-	if tools, ok := rawReq["tools"].([]any); ok && dsToolSliceHasWebSearch(tools) {
-		return true
-	}
-	if addLists, count := toolbridge.ExtractAdditionalToolLists(rawReq["input"]); count > 0 {
-		for _, list := range addLists {
-			if dsToolSliceHasWebSearch(list) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func dsRewriteTopLevelModel(raw []byte, model string) []byte {
-	obj, err := decodeJSONObject(bytes.NewReader(raw))
-	if err != nil {
-		return raw
-	}
-	if _, ok := obj["model"]; ok {
-		obj["model"] = model
-		if out, err := marshalJSONNoEscape(obj); err == nil {
-			return out
-		}
-	}
-	return raw
 }
 
 func writeAnthropicAPIError(w http.ResponseWriter, status int, errType, message string) {

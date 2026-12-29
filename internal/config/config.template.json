@@ -17,6 +17,7 @@
     "map_web_search": true,
     "enable_read_url": true,
     "conflict_strategy": "auto",
+    "disable_dsml": false,
     "mirror_reasoning_to_summary": false,
     "default_reasoning_effort": "",
     "session_cache": {

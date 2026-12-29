@@ -65,6 +65,7 @@ Default `config.json` template:
     "map_web_search": true,
     "enable_read_url": true,
     "conflict_strategy": "auto",
+    "disable_dsml": false,
     "mirror_reasoning_to_summary": false,
     "default_reasoning_effort": "",
     "session_cache": {
@@ -110,6 +111,7 @@ Default `config.json` template:
 | `restore_response_model` | `true` | Restores the client's originally requested `model` in JSON and SSE responses. |
 | `map_web_search` / `enable_read_url` | `true` / `true` | Maps `web_search*` tools to `deepseek_web_search` and optionally attaches `deepseek_read_url`. |
 | `conflict_strategy` | `"auto"` | Handling of DeepSeek `400`/`422` conflicts (e.g. `deepseek_web_search` with native `custom` tools, `tool_search`, or `strict` schemas): `"auto"` downgrades and retries pre-stream, `"always_wrap"` pre-wraps `apply_patch` when web search is present, `"never_wrap"` disables retry. |
+| `disable_dsml` | `false` | Set to `true` to preserve literal DSML markup in DeepSeek Responses, Chat Completions and Anthropic Messages, in both JSON and SSE. This disables text-to-tool recovery and DSML argument cleanup. Structured tool calls still use the normal bridge. |
 | `mirror_reasoning_to_summary` | `false` | Mirrors DeepSeek reasoning output into Responses `summary_text` fields. |
 | `default_reasoning_effort` | `""` | Fallback effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) when omitted by the client. |
 | `session_cache` | Enabled, 128 MiB RAM and 1 GiB disk | [Tiered session cache](#tiered-session-cache) for `previous_response_id` and reasoning recovery. |
@@ -165,6 +167,7 @@ Check `GET /deepseek/healthz` (or the configured prefix) for `cached_sessions`, 
 
 ### DeepSeek Enhanced Capabilities
 
+- **Responses Lite** automatically bridges tools from `additional_tools`, including the default `functions` namespace. Redeclaring another namespace replaces its members. Client tool search results add matching tools incrementally. A per-turn `allowed_tools` choice limits both the definitions sent to DeepSeek and the tools eligible for DSML recovery.
 - **Lossless tool compatibility**: Preserves DeepSeek's native `{"type":"custom","name":"apply_patch"}` while transparently bridging other `custom` tools, `namespace`, `local_shell`, `shell`, and built-in `{"type":"apply_patch"}` via `function` calls and reconstructing native tool events in JSON and SSE responses.
 - **Pre-stream conflict recovery**: When `conflict_strategy: "auto"`, `400`/`422` tool or schema conflicts are downgraded incrementally (up to 2 retries: wrapping conflicting `custom` tools, disabling `tool_search`/`defer_loading`, or stripping `strict`) before emitting any bytes to the client.
 - **Stateful continuity**: `session_cache` stitches `previous_response_id` turns with stored `instructions` and restores DeepSeek's original `reasoning_text` when stateless clients replay `encrypted_content` items.

@@ -112,6 +112,7 @@ type DeepSeek struct {
 	MapWebSearch             *bool             `json:"map_web_search"`
 	EnableReadURL            *bool             `json:"enable_read_url"`
 	ConflictStrategy         string            `json:"conflict_strategy"`
+	DisableDSML              bool              `json:"disable_dsml"`
 	MirrorReasoningToSummary bool              `json:"mirror_reasoning_to_summary"`
 	DefaultReasoningEffort   string            `json:"default_reasoning_effort"`
 	SessionCache             SessionCache      `json:"session_cache"`

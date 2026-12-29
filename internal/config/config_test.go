@@ -44,6 +44,9 @@ func TestTemplateIsValidAndExtractable(t *testing.T) {
 	if loaded.DeepSeek.PathPrefix != "/deepseek" {
 		t.Fatalf("template deepseek.path_prefix = %q, want /deepseek", loaded.DeepSeek.PathPrefix)
 	}
+	if loaded.DeepSeek.DisableDSML {
+		t.Fatal("template must preserve DSML recovery by default")
+	}
 	if loaded.DeepSeek.UpstreamBaseURL != "https://api.deepseek.com" {
 		t.Fatalf("template deepseek.upstream_base_url = %q, want https://api.deepseek.com", loaded.DeepSeek.UpstreamBaseURL)
 	}
@@ -500,6 +503,7 @@ func TestMigrateBackfillsDeepSeekDualFields(t *testing.T) {
   "upstream_base_url": "https://chat.example/v1",
   "deepseek": {
     "target_model": "deepseek-v4-pro",
+    "disable_dsml": true,
     "session_cache": {"ttl": "12h", "max_entries": 128, "max_disk_bytes": 0}
   }
 }`
@@ -529,6 +533,9 @@ func TestMigrateBackfillsDeepSeekDualFields(t *testing.T) {
 	}
 	if cfg.DeepSeek.TargetModel != "deepseek-v4-pro" {
 		t.Fatalf("existing target_model was overwritten: %q", cfg.DeepSeek.TargetModel)
+	}
+	if !cfg.DeepSeek.DisableDSML {
+		t.Fatal("migration must preserve deepseek.disable_dsml")
 	}
 	cache := cfg.DeepSeek.SessionCache
 	if cache.TTL != "12h" || cache.MaxEntries != 128 || cache.MaxDiskBytesOrDefault() != 0 || cache.MaxMemoryBytes != 128<<20 || cache.DiskDir != "." {
